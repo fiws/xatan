@@ -1,0 +1,53 @@
+namespace xatan
+
+test "slugify normalizes emails, names, underscores, hyphens, and unicode" {
+    assert slugify("Alice.Smith@company.com") == "alice-smith-company-com"
+    assert slugify("Dev+Sandbox@org.net") == "dev-sandbox-org-net"
+    assert slugify("Jane Doe") == "jane-doe"
+    assert slugify("admin_local") == "admin-local"
+    assert slugify("---hello---world---") == "hello-world"
+    assert slugify("   ") == ""
+    assert slugify("Café") == "caf"
+    assert slugify("éñあ") == ""
+}
+
+test "resolve_identity_from uses env override first" {
+    let id: str = resolve_identity_from(.Some("Custom_Prefix"), .None, .None, .None)?
+    assert id == "custom-prefix"
+}
+
+test "resolve_identity_from formats git email with short domain" {
+    let id: str = resolve_identity_from(.None, .Some("Alice.Smith@company.com"), .None, .None)?
+    assert id == "alice-smith-company-com"
+}
+
+test "resolve_identity_from hashes git email with long domain" {
+    let id: str = resolve_identity_from(.None, .Some("jane.doe@super-long-corporate-email-address.com"), .None, .None)?
+    assert id.starts_with("jane-doe-")
+    assert id.len() == 17u64
+}
+
+test "resolve_identity_from falls back to git name" {
+    let id: str = resolve_identity_from(.None, .None, .Some("Jane Doe"), .None)?
+    assert id == "jane-doe"
+}
+
+test "resolve_identity_from falls back to OS user" {
+    let id: str = resolve_identity_from(.None, .None, .None, .Some("admin_local"))?
+    assert id == "admin-local"
+}
+
+test "resolve_identity_from skips empty slug override and uses git email" {
+    let id: str = resolve_identity_from(.Some("---"), .Some("bob@work.com"), .None, .None)?
+    assert id == "bob-work-com"
+}
+
+test "resolve_identity_from fails when no source resolves" {
+    let failed: bool = try {
+        let _ = resolve_identity_from(.None, .None, .None, .None)?
+        false
+    } catch {
+        IdentityError.NotFound => true,
+    }
+    assert failed
+}

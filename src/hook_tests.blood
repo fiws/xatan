@@ -1,0 +1,130 @@
+namespace xatan
+
+test "rewrite_connection_string preserves query and requires sslmode" {
+    assert rewrite_connection_string("postgresql://user:pass@host:5432/postgres", "application")
+        == "postgresql://user:pass@host:5432/application?sslmode=require"
+    assert rewrite_connection_string(
+        "postgresql://user:pass@host:5432/postgres?application_name=xatan#settings",
+        "application",
+    ) == "postgresql://user:pass@host:5432/application?application_name=xatan&sslmode=require#settings"
+    assert rewrite_connection_string(
+        "postgresql://user:pass@host:5432/postgres?sslmode=verify-full&application_name=xatan",
+        "application",
+    ) == "postgresql://user:pass@host:5432/application?sslmode=verify-full&application_name=xatan"
+}
+
+test "parse_host_port parses ipv4, ipv6, default port, and invalid urls" {
+    assert parse_host_port("postgresql://user:pass@localhost:5432/mydb") == .Some(("localhost", 5432u16))
+    assert parse_host_port("postgresql://localhost/mydb") == .Some(("localhost", 5432u16))
+    assert parse_host_port("postgresql://user:pass@[::1]:5432/mydb") == .Some(("::1", 5432u16))
+    assert parse_host_port("postgresql://[::1]/mydb") == .Some(("::1", 5432u16))
+    assert parse_host_port("postgres://some-host:1234?sslmode=require") == .Some(("some-host", 1234u16))
+    assert parse_host_port("invalid-url") == .None
+}
+
+priv fn bind_loopback_listener() -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr: std.sys.SocketAddr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+    let opts: std.sys.ListenOptions = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 4i32 }
+    let fd: std.os.Fd = std.sys.Net.listen(addr, opts)?
+    let port: u16 = try {
+        std.sys.Net.local_port(fd)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            let _ = try { std.sys.Net.close(move fd)? } catch { std.sys.IoError { kind: k, path: p } => { let _ = (k, p) } }
+            fail std.sys.IoError { kind, path }
+        },
+    }
+    (move fd, port)
+}
+
+test "wait_for_database_with succeeds on open listener" {
+    provide { std.sys.Host } {
+        let pair: (std.os.Fd, u16) = bind_loopback_listener()?
+        let fd: std.os.Fd = pair.0
+        let port: u16 = pair.1
+        defer {
+            let _ = try { std.sys.Net.close(move fd)? } catch { std.sys.IoError { kind, path } => { let _ = (kind, path) } }
+        }
+        let url: str = "postgresql://user:pass@127.0.0.1:${port}/mydb"
+        wait_for_database_with(url, false, 2u64, 10i64, 100i64)?
+    }
+}
+
+test "wait_for_database_with fails on closed port" {
+    provide { std.sys.Host } {
+        let pair: (std.os.Fd, u16) = bind_loopback_listener()?
+        let port: u16 = pair.1
+        std.sys.Net.close(move pair.0)?
+        let url: str = "postgresql://user:pass@127.0.0.1:${port}/mydb"
+        let failed: bool = try {
+            wait_for_database_with(url, false, 2u64, 10i64, 50i64)?
+            false
+        } catch {
+            HookError.Message { .. } => true,
+        }
+        assert failed
+    }
+}
+
+test "run_post_create_hook_with injects all expected env vars" {
+    provide { std.sys.Host } {
+        let pair: (std.os.Fd, u16) = bind_loopback_listener()?
+        let fd: std.os.Fd = pair.0
+        let port: u16 = pair.1
+        defer {
+            let _ = try { std.sys.Net.close(move fd)? } catch { std.sys.IoError { kind, path } => { let _ = (kind, path) } }
+        }
+        let url: str = "postgresql://user:pass@127.0.0.1:${port}/mydb"
+        let cmd: str = "test \"$$DATABASE_URL\" = \"${url}\" && test \"$$XATA_DATABASE_URL\" = \"${url}\" && test \"$$XATAN_BRANCH_NAME\" = \"test-branch\" && test \"$$XATAN_PARENT_BRANCH\" = \"main\" && test \"$$XATA_ORG_ID\" = \"test-org\" && test \"$$XATA_PROJECT_ID\" = \"test-proj\" && test \"$$XATA_DATABASE_NAME\" = \"test-db\""
+        let cfg: ResolvedConfig = ResolvedConfig {
+            org: "test-org",
+            project: "test-proj",
+            database: "test-db",
+            default_parent: "main",
+            api_key: "test-key",
+            post_create: .None,
+            auto_prune: true,
+        }
+        let ctx: HookContext = HookContext {
+            command: cmd,
+            connection_url: url,
+            branch_name: "test-branch",
+            parent_branch: "main",
+        }
+        run_post_create_hook_with(ctx, cfg, true, 2, 10, 100)?
+    }
+}
+
+test "run_post_create_hook_with reports non-zero exit code" {
+    provide { std.sys.Host } {
+        let pair: (std.os.Fd, u16) = bind_loopback_listener()?
+        let fd: std.os.Fd = pair.0
+        let port: u16 = pair.1
+        defer {
+            let _ = try { std.sys.Net.close(move fd)? } catch { std.sys.IoError { kind, path } => { let _ = (kind, path) } }
+        }
+        let url: str = "postgresql://user:pass@127.0.0.1:${port}/mydb"
+        let cfg: ResolvedConfig = ResolvedConfig {
+            org: "test-org",
+            project: "test-proj",
+            database: "test-db",
+            default_parent: "main",
+            api_key: "test-key",
+            post_create: .None,
+            auto_prune: true,
+        }
+        let ctx: HookContext = HookContext {
+            command: "exit 42",
+            connection_url: url,
+            branch_name: "test-branch",
+            parent_branch: "main",
+        }
+        let err_msg: str = try {
+            run_post_create_hook_with(ctx, cfg, true, 2, 10, 100)?
+            ""
+        } catch {
+            e => std.text.show(e),
+        }
+        assert err_msg.contains("42")
+    }
+}

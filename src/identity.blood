@@ -1,0 +1,153 @@
+/// Developer identity resolution and ASCII slugification.
+namespace xatan
+
+@derive(std.Eq, Copy)
+pub enum IdentityError {
+    NotFound,
+}
+
+impl std.Show for IdentityError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .NotFound => s.push("Failed to resolve any valid identity fallback"),
+        }
+    }
+}
+
+/// Computes deterministic stable FNV-1a 32-bit hash.
+@overflow(wrap)
+priv fn fnv1a_32(s: str) -> u32 {
+    let hash: u32 = 2166136261u32
+    for i in 0..s.len() {
+        hash = (hash ^ s.byte(i).to_u32()) * 16777619u32
+    }
+    hash
+}
+
+/// Formats a `u32` as 8 lowercase hexadecimal digits.
+priv fn format_hex_u32(v: u32) -> str {
+    let out: str = std.text.with_capacity(8)
+    let shift: u64 = 28
+    for _ in 0..8 {
+        let nibble: u8 = ((v >> shift.to_u32()) & 15).to_u8()
+        let ch: u8 = if nibble < 10 { 48u8 + nibble } else { 87u8 + nibble }
+        out.push_byte(ch)
+        if shift >= 4 {
+            shift -= 4
+        }
+    }
+    out
+}
+
+/// Converts ASCII uppercase bytes in `s` to lowercase while preserving all UTF-8 bytes safely.
+pub fn ascii_lower(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    try {
+        out.to_str()?
+    } catch {
+        Malformed { .. } => s.clone(),
+    }
+}
+
+/// Converts a raw identifier to an ASCII-safe lowercase hyphen-separated prefix.
+/// Multi-byte UTF-8 sequences are all >= 0x80 and collapse cleanly into a single `-`.
+pub fn slugify(s: str) -> str {
+    let out: str = std.text.with_capacity(s.len())
+    let in_hyphen: bool = false
+    let started: bool = false
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        let is_lower: bool = b >= 'a' && b <= 'z'
+        let is_upper: bool = b >= 'A' && b <= 'Z'
+        let is_digit: bool = b >= '0' && b <= '9'
+        if is_lower || is_upper || is_digit {
+            if in_hyphen && started {
+                out.push_byte('-')
+            }
+            let lower: u8 = if is_upper { b + 32u8 } else { b }
+            if lower < 128u8 {
+                out.push_byte(lower)
+            }
+            in_hyphen = false
+            started = true
+        } else {
+            in_hyphen = true
+        }
+    }
+    out
+}
+
+/// Pure identity resolution helper for deterministic unit testing.
+pub fn resolve_identity_from(
+    env_prefix: Option<str>,
+    git_email: Option<str>,
+    git_name: Option<str>,
+    os_user: Option<str>,
+) -> str fails { IdentityError } {
+    // 1. Environment override
+    if env_prefix is .Some(raw) {
+        let slugged: str = slugify(raw.trim())
+        if !slugged.is_empty() { return slugged }
+    }
+
+    // 2. Git email extraction
+    if git_email is .Some(email) {
+        let trimmed: str = email.trim()
+        let at_idx: Option<u64> = try {
+            .Some(trimmed.find("@")?)
+        } catch {
+            NotFound {} => .None,
+        }
+        if at_idx is .Some(idx) {
+            let local_part: view str = trimmed[0..idx]
+            let domain_part: view str = trimmed[(idx + 1)..trimmed.len()]
+            let local_trimmed: str = local_part.trim()
+            let domain_trimmed: str = domain_part.trim()
+            if !local_trimmed.is_empty() && !domain_trimmed.is_empty() {
+                let raw_id: str = if domain_trimmed.len() <= 12 {
+                    "${local_trimmed}-${domain_trimmed}"
+                } else {
+                    "${local_trimmed}-${format_hex_u32(fnv1a_32(domain_trimmed))}"
+                }
+                let slugged: str = slugify(raw_id)
+                if !slugged.is_empty() { return slugged }
+            }
+        }
+    }
+
+    // 3. Git name fallback
+    if git_name is .Some(name) {
+        let slugged: str = slugify(name.trim())
+        if !slugged.is_empty() { return slugged }
+    }
+
+    // 4. OS user fallback
+    if os_user is .Some(user) {
+        let slugged: str = slugify(user.trim())
+        if !slugged.is_empty() { return slugged }
+    }
+
+    fail .NotFound
+}
+
+/// Resolves developer prefix using env override, git config, and OS user fallbacks.
+pub fn resolve_identity() -> str needs { std.sys.Env, std.sys.Process } fails { IdentityError } {
+    let os_user: Option<str> = match std.sys.Env.var("USER") {
+        .Some(u) => .Some(u),
+        .None => std.sys.Env.var("LOGNAME"),
+    }
+    resolve_identity_from(
+        std.sys.Env.var("XATAN_PREFIX"),
+        git_config("user.email"),
+        git_config("user.name"),
+        os_user,
+    )?
+}

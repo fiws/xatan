@@ -1,0 +1,90 @@
+namespace xatan
+
+test "resolve_target_branch_from_sources respects precedence and fallback" {
+    let explicit: (str, bool) = resolve_target_branch_from_sources(
+        "test-user",
+        .Some("explicit"),
+        .Some("vcs-ref"),
+        .Some(NO_BRANCH_SUFFIX),
+    )?
+    assert explicit == ("test-user-explicit", false)
+
+    let already_prefixed: (str, bool) = resolve_target_branch_from_sources(
+        "test-user",
+        .Some("test-user-explicit"),
+        .Some("ignored-vcs-ref"),
+        .Some(NO_BRANCH_SUFFIX),
+    )?
+    assert already_prefixed == ("test-user-explicit", false)
+
+    let vcs: (str, bool) = resolve_target_branch_from_sources(
+        "test-user",
+        .None,
+        .Some("vcs-ref"),
+        .Some(NO_BRANCH_SUFFIX),
+    )?
+    assert vcs == ("test-user-vcs-ref", false)
+
+    let fallback: (str, bool) = resolve_target_branch_from_sources(
+        "test-user",
+        .None,
+        .None,
+        .Some(NO_BRANCH_SUFFIX),
+    )?
+    assert fallback == ("test-user-nobranch", true)
+
+    let failed: bool = try {
+        let _ = resolve_target_branch_from_sources("test-user", .None, .None, .None)?
+        false
+    } catch {
+        CliError.Failed { .. } => true,
+        CliError.NotFound { .. } => false,
+        CliError.Aborted => false,
+    }
+    assert failed
+}
+
+test "psql_args appends authenticated connection URL after forwarded args" {
+    let out: Vec<str> = psql_args(
+        "postgresql://user:password@example.test/database",
+        ["-c", "SELECT 1"],
+    )
+    assert out == ["-c", "SELECT 1", "postgresql://user:password@example.test/database"]
+}
+
+test "cli parses completions, psql, shell, and url prune flags" {
+    let c: Cli = cli.parse<Cli>(["completions", "bash"])?
+    assert c is .Completions { shell: .Bash }
+
+    let q: str = "SELECT c_defaults FROM user_info WHERE c_uid = 'testuser'"
+    let p1: Cli = cli.parse<Cli>(["psql", "-c", q.clone()])?
+    assert p1 is .Psql { branch: .None, args } && args == ["-c", q]
+
+    let p2: Cli = cli.parse<Cli>(["psql", "--branch", "feature", "-f", "schema.sql"])?
+    assert p2 is .Psql { branch: .Some("feature"), args } && args == ["-f", "schema.sql"]
+
+    let sh: Cli = cli.parse<Cli>(["shell", "feature"])?
+    assert sh is .Shell { name: .Some("feature") }
+
+    let u1: Cli = cli.parse<Cli>(["url"])?
+    assert u1 is .Url { prune: false, no_prune: false, .. }
+
+    let u2: Cli = cli.parse<Cli>(["url", "--prune"])?
+    assert u2 is .Url { prune: true, no_prune: false, .. }
+
+    let u3: Cli = cli.parse<Cli>(["url", "--no-prune"])?
+    assert u3 is .Url { prune: false, no_prune: true, .. }
+
+    let u4: Cli = cli.parse<Cli>(["url", "--skip-prune"])?
+    assert u4 is .Url { prune: false, no_prune: true, .. }
+}
+
+test "cli rejects conflicting list --mine and --all flags" {
+    let failed: bool = try {
+        let _ = cli.parse<Cli>(["list", "--mine", "--all"])?
+        false
+    } catch {
+        cli.Usage { .. } => true,
+    }
+    assert failed
+}

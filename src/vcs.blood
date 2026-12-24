@@ -1,0 +1,196 @@
+/// VCS discovery and branch/revision lookup for Git and Jujutsu.
+namespace xatan
+
+@derive(std.Eq, Copy)
+pub enum VcsError {
+    NoRepository,
+}
+
+impl std.Show for VcsError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .NoRepository => s.push("No local VCS repository (.git or .jj) found in the current directory or its parent directories."),
+        }
+    }
+}
+
+/// Checks whether a directory entry exists at `path` (`.git` or `.jj` may be a dir or file).
+pub fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Resolves `path`'s file kind, following symlinks via `std.sys.Fs.resolve`.
+priv fn stat_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    try {
+        let info: std.sys.Stat = std.sys.Fs.stat(path)?
+        if info.kind is .Symlink {
+            let resolved: str = std.sys.Fs.resolve(path)?
+            .Some(std.sys.Fs.stat(resolved)?.kind)
+        } else {
+            .Some(info.kind)
+        }
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// Checks whether `path` is a regular file (following symlinks).
+pub fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    stat_kind(path) is .Some(.File)
+}
+
+/// Checks whether `path` is a directory (following symlinks).
+pub fn is_directory(path: str) -> bool needs { std.sys.Fs } {
+    stat_kind(path) is .Some(.Dir)
+}
+
+/// Searches upward from the current working directory for a `.git` or `.jj` marker.
+/// Falls back to the resolved current directory when no VCS root is found.
+pub fn find_repo_root() -> Option<str> needs { std.sys.Fs } {
+    let start: str = try {
+        std.sys.Fs.resolve(".")?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let current: str = start.clone()
+    loop {
+        if path_exists(std.path.join(current, ".git")) || path_exists(std.path.join(current, ".jj")) {
+            return .Some(current)
+        }
+        let next: Option<str> = try {
+            .Some(std.path.parent(current)?)
+        } catch {
+            NotFound {} => .None,
+        }
+        match next {
+            .Some(p) => {
+                if p == current {
+                    break
+                }
+                current = p
+            },
+            .None => break,
+        }
+    }
+    .Some(start)
+}
+
+/// Runs `program` with `args` and returns trimmed stdout if exit code is 0 and non-empty.
+priv fn run_stdout_trimmed(program: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let output: std.sys.Output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if !(output.status is .Code { code: 0u8 }) {
+        return .None
+    }
+    let trimmed: str = output.stdout.trim()
+    if trimmed.is_empty() {
+        .None
+    } else {
+        .Some(trimmed)
+    }
+}
+
+/// Runs `program` with `args` and returns raw stdout on exit code 0.
+priv fn run_stdout_ok(program: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let output: std.sys.Output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if output.status is .Code { code: 0u8 } {
+        .Some(output.stdout)
+    } else {
+        .None
+    }
+}
+
+/// Queries `git config --get <key>`.
+pub fn git_config(key: str) -> Option<str> needs { std.sys.Process } {
+    run_stdout_trimmed("git", ["config", "--get", key.clone()])
+}
+
+/// Queries the active Jujutsu revision root change ID or falls back to the current Git branch.
+pub fn current_vcs_ref() -> Option<str> needs { std.sys.Process } {
+    let jj: Option<str> = run_stdout_trimmed(
+        "jj",
+        ["log", "-r", "roots(trunk()..@)", "-T", "change_id.short(12)", "--no-graph", "--color=never"],
+    )
+    if jj is .Some(_) {
+        return jj
+    }
+    run_stdout_trimmed("git", ["branch", "--show-current"])
+}
+
+/// Inserts slugified non-empty lines from `text` into `out`.
+priv fn insert_slugified_lines(text: str, mut out: Set<str>) {
+    for line in text.lines() {
+        let trimmed: str = line.trim()
+        if !trimmed.is_empty() {
+            let slug: str = slugify(trimmed)
+            if !slug.is_empty() {
+                let _ = out.insert(move slug)
+            }
+        }
+    }
+}
+
+/// Collects slugified local Git branches, Jujutsu change IDs, and Jujutsu bookmarks.
+pub fn local_vcs_equivalents() -> Set<str> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { VcsError } {
+    let root: str = find_repo_root() ?? "."
+    let has_git: bool = path_exists(std.path.join(root, ".git"))
+    let has_jj: bool = path_exists(std.path.join(root, ".jj"))
+    if !has_git && !has_jj {
+        fail .NoRepository
+    }
+
+    let equivalents: Set<str> = Set.new()
+
+    if has_git {
+        match run_stdout_ok("git", ["branch", "--format=%(refname:short)"]) {
+            .Some(out) => insert_slugified_lines(out, mut equivalents),
+            .None => std.sys.Stdio.eprintln("Warning: Failed to retrieve local Git branches."),
+        }
+    }
+
+    if has_jj {
+        match run_stdout_ok(
+            "jj",
+            ["log", "-r", "all()", "-T", "change_id.short(12) ++ \"\\n\"", "--no-graph", "--color=never"],
+        ) {
+            .Some(out) => insert_slugified_lines(out, mut equivalents),
+            .None => std.sys.Stdio.eprintln("Warning: Failed to retrieve visible Jujutsu revisions."),
+        }
+
+        let bookmarks: Option<str> = match run_stdout_ok(
+            "jj",
+            ["bookmark", "list", "-T", "name ++ \"\\n\"", "--color=never"],
+        ) {
+            .Some(out) => .Some(out),
+            .None => run_stdout_ok(
+                "jj",
+                ["branch", "list", "-T", "name ++ \"\\n\"", "--color=never"],
+            ),
+        }
+        match bookmarks {
+            .Some(out) => insert_slugified_lines(out, mut equivalents),
+            .None => std.sys.Stdio.eprintln("Warning: Failed to retrieve Jujutsu bookmarks."),
+        }
+    }
+
+    equivalents
+}

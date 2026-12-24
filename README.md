@@ -1,6 +1,6 @@
 # xatan
 
-A CLI written in rust that gives you a branched [Xata](https://xata.io) database for any git branch.
+A CLI written in [Blood](https://github.com/anomalyco/blood) that gives you a branched [Xata](https://xata.io) database for any git branch.
 
 Basically, instead of manual branch naming and configuration, `xatan` maps your database branches to your local Git branch or Jujutsu (jj) revision, while also automatically prefixing them with your developer identity to keep everyone's branches in your team isolated.
 
@@ -15,7 +15,7 @@ mise use github:fiws/xatan
 Alternatively, you can build from source:
 
 ```bash
-cargo install --git https://github.com/fiws/xatan
+blood build xatan.main -o xatan
 ```
 
 ## Setup & Configuration

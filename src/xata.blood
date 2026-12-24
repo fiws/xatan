@@ -1,0 +1,277 @@
+/// Xata HTTP API client using Blood's `http.Client` service.
+namespace xatan
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct XataBranch {
+    pub id: str,
+    pub name: str,
+    @std.Json(rename: "createdAt")
+    pub created_at: Option<str> = .None,
+    @std.Json(rename: "parentID")
+    pub parent_id: Option<str> = .None,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct XataBranchesResponse {
+    pub branches: Vec<XataBranch>,
+}
+
+@derive(std.Json)
+priv struct BranchCredentials {
+    @std.Json(rename: "connectionString")
+    priv connection_string: str,
+}
+
+@derive(std.Json)
+pub struct CreateBranchRequest {
+    pub mode: str,
+    pub name: str,
+    @std.Json(rename: "parentID")
+    pub parent_id: Option<str> = .None,
+}
+
+@derive(std.Eq)
+pub enum XataError {
+    Api { status: u16, message: str },
+    Http { message: str },
+    Parse { message: str },
+}
+
+impl std.Show for XataError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Api { status, message } => {
+                s.push("Xata API error (")
+                s.push_u64(status.to_u64())
+                s.push("): ")
+                s.push(message)
+            },
+            .Http { message } => {
+                s.push("HTTP request failed: ")
+                s.push(message)
+            },
+            .Parse { message } => {
+                s.push("Failed to parse response: ")
+                s.push(message)
+            },
+        }
+    }
+}
+
+pub fn XataError.is_not_found(e: XataError) -> bool {
+    e is .Api { status: 404, .. }
+}
+
+pub struct XataClient {
+    priv base_url: str = "https://api.xata.tech",
+    priv api_key: str,
+    priv org: str,
+    priv project: str,
+}
+
+pub fn XataClient.new(config: ResolvedConfig) -> XataClient {
+    XataClient {
+        base_url: "https://api.xata.tech",
+        api_key: config.api_key.clone(),
+        org: config.org.clone(),
+        project: config.project.clone(),
+    }
+}
+
+priv fn branches_url(client: XataClient) -> str {
+    "${client.base_url}/organizations/${client.org}/projects/${client.project}/branches"
+}
+
+priv fn branch_url(client: XataClient, branch_id: str) -> str {
+    "${branches_url(client)}/${branch_id}"
+}
+
+priv fn authed_request(client: XataClient, move req: http.ClientRequest) -> http.ClientRequest fails { XataError } {
+    try {
+        req.with_bearer(client.api_key)?
+    } catch {
+        e => fail .Http { message: std.text.show(e) },
+    }
+}
+
+priv fn send(req: http.ClientRequest) -> http.ClientResponse needs { http.Client } fails { XataError } {
+    try {
+        http.Client.execute(req)?
+    } catch {
+        e => fail .Http { message: std.text.show(e) },
+    }
+}
+
+priv fn api_error(resp: http.ClientResponse) -> XataError {
+    let status: u16 = resp.status
+    let text: str = (try resp.text()).ok() ?? "(unreadable response body)"
+    let extracted: Option<str> = try {
+        let val: std.json.Value = std.json.decode<std.json.Value>(text)?
+        if val.get_view("message") is .Some(m) {
+            if m is .Str { value } {
+                .Some(value.clone())
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    XataError.Api {
+        status,
+        message: extracted ?? text,
+    }
+}
+
+priv fn decode_json_response<T: std.Json>(resp: http.ClientResponse) -> T fails { XataError } {
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail api_error(resp)
+    }
+    try {
+        resp.json<T>()?
+    } catch {
+        e => fail XataError.Parse { message: std.text.show(e) },
+    }
+}
+
+priv fn find_branch_id(branches: Vec<XataBranch>, branch_name: str) -> Option<str> {
+    for b in branches {
+        if b.name == branch_name || b.id == branch_name {
+            return .Some(b.id.clone())
+        }
+    }
+    .None
+}
+
+/// Lists all branches for the active project.
+pub fn XataClient.list_branches(client: XataClient) -> Vec<XataBranch> needs { http.Client } fails { XataError } {
+    let req: http.ClientRequest = authed_request(client, http.ClientRequest.get(branches_url(client)))?
+    let resp: http.ClientResponse = send(req)?
+    let body: XataBranchesResponse = decode_json_response<XataBranchesResponse>(resp)?
+    body.branches
+}
+
+/// Resolves a branch name to its ID via `list_branches`, falling back to `branch_name` on API error.
+priv fn resolve_branch_id_for_lookup(client: XataClient, branch_name: str) -> Option<str> needs { http.Client } {
+    try {
+        let branches: Vec<XataBranch> = client.list_branches()?
+        find_branch_id(branches, branch_name)
+    } catch {
+        XataError.Api { .. } => .Some(branch_name.clone()),
+        XataError.Http { .. } => .Some(branch_name.clone()),
+        XataError.Parse { .. } => .Some(branch_name.clone()),
+    }
+}
+
+/// Fetches branch details by name or ID. Returns `.None` if missing or 404.
+pub fn XataClient.get_branch(client: XataClient, branch_name: str) -> Option<XataBranch> needs { http.Client } fails { XataError } {
+    let .Some(target_id) = resolve_branch_id_for_lookup(client, branch_name) else {
+        return .None
+    }
+    let req: http.ClientRequest = authed_request(client, http.ClientRequest.get(branch_url(client, target_id)))?
+    let resp: http.ClientResponse = send(req)?
+    if resp.status == 404u16 {
+        return .None
+    }
+    .Some(decode_json_response<XataBranch>(resp)?)
+}
+
+/// Retrieves the connection string from the branch credentials endpoint.
+pub fn XataClient.get_branch_connection_string(client: XataClient, branch_id: str) -> str needs { http.Client } fails { XataError } {
+    let url: str = "${branch_url(client, branch_id)}/credentials"
+    let req: http.ClientRequest = authed_request(client, http.ClientRequest.get(url))?
+    let resp: http.ClientResponse = send(req)?
+    let creds: BranchCredentials = decode_json_response<BranchCredentials>(resp)?
+    creds.connection_string
+}
+
+/// Creates a new branch inheriting from `parent_id`.
+pub fn XataClient.create_branch(client: XataClient, branch_name: str, parent_id: Option<str>) -> XataBranch needs { http.Client } fails { XataError } {
+    let payload: CreateBranchRequest = CreateBranchRequest {
+        mode: "inherit",
+        name: branch_name.clone(),
+        parent_id: parent_id.clone(),
+    }
+    let req: http.ClientRequest = authed_request(
+        client,
+        http.ClientRequest.post(branches_url(client)).with_json<CreateBranchRequest>(payload),
+    )?
+    let resp: http.ClientResponse = send(req)?
+    decode_json_response<XataBranch>(resp)?
+}
+
+/// Deletes a branch by ID, treating HTTP 404 as success.
+pub fn XataClient.delete_branch_by_id(client: XataClient, branch_id: str) needs { http.Client } fails { XataError } {
+    let req: http.ClientRequest = authed_request(client, http.ClientRequest.delete(branch_url(client, branch_id)))?
+    let resp: http.ClientResponse = send(req)?
+    if resp.status == 404u16 {
+        return
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail api_error(resp)
+    }
+}
+
+/// Deletes a branch by name or ID, treating missing/404 as success.
+pub fn XataClient.delete_branch(client: XataClient, branch_name: str) needs { http.Client } fails { XataError } {
+    let .Some(target_id) = resolve_branch_id_for_lookup(client, branch_name) else {
+        return
+    }
+    client.delete_branch_by_id(target_id)?
+}
+
+/// Deletes multiple branches concurrently using `http.Client.execute_all`.
+pub fn XataClient.delete_branches_by_ids(
+    client: XataClient,
+    ids: Vec<str>,
+) -> Vec<Result<(), XataError>> needs { http.Client } {
+    let reqs: Vec<http.ClientRequest> = Vec.with_capacity(ids.len())
+    for id in ids {
+        let built: Result<http.ClientRequest, XataError> = try {
+            Result.Ok(authed_request(client, http.ClientRequest.delete(branch_url(client, id)))?)
+        } catch {
+            e => Result.Err(e),
+        }
+        match move built {
+            .Ok(r) => reqs.push(move r),
+            .Err(e) => {
+                // Header validation should never fail here for a valid API key,
+                // so preserve per-item error alignment without aborting the batch.
+                let results: Vec<Result<(), XataError>> = Vec.with_capacity(ids.len())
+                for _ in ids {
+                    results.push(.Err(e.clone()))
+                }
+                return results
+            },
+        }
+    }
+    let responses: Vec<Result<http.ClientResponse, http.ClientError>> = http.Client.execute_all(reqs.view_of(), 0u64)
+    let results: Vec<Result<(), XataError>> = Vec.with_capacity(responses.len())
+    for res in move responses {
+        match move res {
+            .Ok(resp) => {
+                if resp.status == 404u16 || (resp.status >= 200u16 && resp.status < 300u16) {
+                    results.push(.Ok(()))
+                } else {
+                    results.push(.Err(api_error(resp)))
+                }
+            },
+            .Err(e) => results.push(.Err(XataError.Http { message: std.text.show(e) })),
+        }
+    }
+    results
+}
+
+/// Resolves a parent branch name to its ID via `list_branches`, falling back to `parent_name`.
+pub fn XataClient.resolve_parent_id(client: XataClient, parent_name: str) -> str needs { http.Client } {
+    try {
+        let branches: Vec<XataBranch> = client.list_branches()?
+        find_branch_id(branches, parent_name) ?? parent_name.clone()
+    } catch {
+        XataError.Api { .. } => parent_name.clone(),
+        XataError.Http { .. } => parent_name.clone(),
+        XataError.Parse { .. } => parent_name.clone(),
+    }
+}

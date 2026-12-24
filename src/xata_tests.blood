@@ -1,0 +1,139 @@
+namespace xatan
+
+priv fn test_xata_config() -> ResolvedConfig {
+    ResolvedConfig {
+        org: "test-org",
+        project: "test-proj",
+        database: "test-db",
+        default_parent: "main",
+        api_key: "test-key",
+        post_create: .None,
+        auto_prune: true,
+    }
+}
+
+priv fn test_client() -> XataClient {
+    XataClient.new(test_xata_config())
+}
+
+test "get_branch returns decoded branch on 200" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get(
+            "/organizations/test-org/projects/test-proj/branches",
+            200u16,
+            r#"{"branches":[{"id":"my-branch","name":"my-branch","createdAt":"2023-11-07T05:31:56Z","parentID":"main"}]}"#,
+        )
+        http.ClientStubCtrl.on_get(
+            "/organizations/test-org/projects/test-proj/branches/my-branch",
+            200u16,
+            r#"{"id":"my-branch","name":"my-branch","createdAt":"2023-11-07T05:31:56Z","parentID":"main"}"#,
+        )
+        let res: Option<XataBranch> = test_client().get_branch("my-branch")?
+        assert res == .Some(XataBranch {
+            id: "my-branch",
+            name: "my-branch",
+            created_at: .Some("2023-11-07T05:31:56Z"),
+            parent_id: .Some("main"),
+        })
+    }
+}
+
+test "get_branch returns None on 404" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get(
+            "/organizations/test-org/projects/test-proj/branches/missing-branch",
+            404u16,
+            r#"{"message":"not found"}"#,
+        )
+        let res: Option<XataBranch> = test_client().get_branch("missing-branch")?
+        assert res == .None
+    }
+}
+
+test "get_branch_connection_string extracts connectionString" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get(
+            "/organizations/test-org/projects/test-proj/branches/branch-id/credentials",
+            200u16,
+            r#"{"username":"xata","password":"secret","hostname":"branch-id.eu-central-1.xata.tech","port":5432,"dbname":"postgres","connectionString":"postgresql://xata:secret@branch-id.eu-central-1.xata.tech:5432/postgres"}"#,
+        )
+        let url: str = test_client().get_branch_connection_string("branch-id")?
+        assert url == "postgresql://xata:secret@branch-id.eu-central-1.xata.tech:5432/postgres"
+    }
+}
+
+test "create_branch posts inherit request and decodes response" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post(
+            "/organizations/test-org/projects/test-proj/branches",
+            200u16,
+            r#"{"id":"new-branch","name":"new-branch","parentID":"main"}"#,
+        )
+        let res: XataBranch = test_client().create_branch("new-branch", .Some("main"))?
+        assert res == XataBranch {
+            id: "new-branch",
+            name: "new-branch",
+            created_at: .None,
+            parent_id: .Some("main"),
+        }
+    }
+}
+
+test "delete_branch treats 200 and 404 as success" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_delete(
+            "/organizations/test-org/projects/test-proj/branches/b1",
+            200u16,
+            "",
+        )
+        http.ClientStubCtrl.on_delete(
+            "/organizations/test-org/projects/test-proj/branches/b2",
+            404u16,
+            "",
+        )
+        test_client().delete_branch("b1")?
+        test_client().delete_branch("b2")?
+    }
+}
+
+test "delete_branches_by_ids handles concurrent batch results" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_delete(
+            "/organizations/test-org/projects/test-proj/branches/id-1",
+            200u16,
+            "",
+        )
+        http.ClientStubCtrl.on_delete(
+            "/organizations/test-org/projects/test-proj/branches/id-2",
+            404u16,
+            "",
+        )
+        http.ClientStubCtrl.on_delete(
+            "/organizations/test-org/projects/test-proj/branches/id-3",
+            500u16,
+            r#"{"message":"boom"}"#,
+        )
+        let results: Vec<Result<(), XataError>> = test_client().delete_branches_by_ids(["id-1", "id-2", "id-3"])
+        assert results.len() == 3u64
+        assert results[0].is_ok()
+        assert results[1].is_ok()
+        assert results[2].is_err()
+    }
+}
+
+test "list_branches surfaces API JSON error message" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get(
+            "/organizations/test-org/projects/test-proj/branches",
+            403u16,
+            r#"{"message":"forbidden by policy"}"#,
+        )
+        let err_msg: str = try {
+            let _ = test_client().list_branches()?
+            ""
+        } catch {
+            e => std.text.show(e),
+        }
+        assert err_msg.contains("forbidden by policy")
+    }
+}

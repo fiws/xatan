@@ -1,0 +1,41 @@
+namespace xatan
+
+priv fn ts_at(seconds_ago: i64, now: std.time.Timestamp) -> str {
+    let past: std.time.Timestamp = std.time.add(now, std.time.seconds(0i64 - seconds_ago)) ?? now
+    std.time.format_rfc3339(past)
+}
+
+test "humanize_time_ago formats all relative spans and falls back on invalid" {
+    let now: std.time.Timestamp = std.time.parse_rfc3339("2026-12-24T12:00:00Z")?
+    assert humanize_time_ago(ts_at(10i64, now), now) == "just now"
+    assert humanize_time_ago(ts_at(45i64, now), now) == "just now"
+    assert humanize_time_ago(ts_at(120i64, now), now) == "2 minutes ago"
+    assert humanize_time_ago(ts_at(3600i64, now), now) == "1 hour ago"
+    assert humanize_time_ago(ts_at(10800i64, now), now) == "3 hours ago"
+    assert humanize_time_ago(ts_at(86400i64, now), now) == "1 day ago"
+    assert humanize_time_ago(ts_at(432000i64, now), now) == "5 days ago"
+    assert humanize_time_ago(ts_at(2592000i64, now), now) == "1 month ago"
+    assert humanize_time_ago(ts_at(7776000i64, now), now) == "3 months ago"
+    assert humanize_time_ago(ts_at(31536000i64, now), now) == "1 year ago"
+    assert humanize_time_ago(ts_at(63072000i64, now), now) == "2 years ago"
+    assert humanize_time_ago("invalid", now) == "invalid"
+}
+
+test "render_branches_table renders indicators, parent lookup, and optional color" {
+    let now: std.time.Timestamp = std.time.parse_rfc3339("2026-12-24T12:00:00Z")?
+    let all: Vec<XataBranch> = [
+        XataBranch { id: "id-main", name: "main", created_at: .Some("2026-12-24T11:58:00Z"), parent_id: .None },
+        XataBranch { id: "id-feat", name: "alice-feat", created_at: .Some("2026-12-24T11:00:00Z"), parent_id: .Some("id-main") },
+        XataBranch { id: "id-other", name: "alice-other", created_at: .None, parent_id: .Some("id-main") },
+    ]
+    let plain: str = render_branches_table(all, all, "alice", .Some("alice-feat"), false, now)
+    assert plain.contains("┌")
+    assert plain.contains("[*] alice-feat")
+    assert plain.contains(" *  alice-other")
+    assert plain.contains("main")
+    assert plain.contains("1 hour ago")
+    assert !plain.contains("\x1b[1;32m")
+
+    let colored: str = render_branches_table(all, all, "alice", .Some("alice-feat"), true, now)
+    assert colored.contains("\x1b[1;32malice-feat\x1b[0m")
+}
