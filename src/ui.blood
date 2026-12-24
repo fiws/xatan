@@ -1,0 +1,283 @@
+/// Minimal stderr logging, interactive prompting, and branch table formatting.
+namespace xatan
+
+@derive(std.Eq)
+pub enum PromptError {
+    Cancelled,
+    Failed { message: str },
+}
+
+impl std.Show for PromptError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Cancelled => s.push("Operation cancelled."),
+            .Failed { message } => {
+                s.push("Prompt failed: ")
+                s.push(message)
+            },
+        }
+    }
+}
+
+pub fn stdout_is_color() -> bool needs { std.sys.Env, std.sys.Stdio } {
+    if !std.sys.Stdio.is_tty(1i32) {
+        return false
+    }
+    match std.sys.Env.var("NO_COLOR") {
+        .Some(v) => v.is_empty(),
+        .None => true,
+    }
+}
+
+pub fn is_interactive_tty() -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.is_tty(1i32) && std.sys.Stdio.is_tty(2i32)
+}
+
+pub fn write_stdout_line(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes: Vec<u8> = std.bytes.of_str("${line}\n")
+    std.sys.Stdio.write_out(bytes.view_of())?
+}
+
+pub fn write_stderr(text: str) needs { std.sys.Stdio } {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let _ = try std.sys.Stdio.write_err_bytes(bytes.view_of())
+}
+
+pub fn log_info(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("[xatan] ${msg}")
+}
+
+pub fn log_warn(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Warning: ${msg}")
+}
+
+pub fn log_error(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Error: ${msg}")
+}
+
+/// Reads a single line from stdin byte-by-byte without consuming past `\n`.
+priv fn read_stdin_line() -> str needs { std.sys.Stdio } fails { PromptError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1)
+    loop {
+        chunk.clear()
+        let n: u64 = try {
+            std.sys.Stdio.read_in_max(mut chunk, 1)?
+        } catch {
+            e => fail PromptError.Failed { message: std.text.show(e) },
+        }
+        if n == 0 {
+            if out.is_empty() {
+                fail .Cancelled
+            }
+            break
+        }
+        let b: u8 = chunk.view_of()[0]
+        if b == '\n' {
+            break
+        }
+        if b != '\r' {
+            out.push_byte(b)
+        }
+    }
+    try {
+        out.to_str()?
+    } catch {
+        e => fail PromptError.Failed { message: std.text.show(e) },
+    }
+}
+
+/// Prompts for text input on stderr, falling back to `default` on empty entry.
+pub fn prompt_text(label: str, default: Option<str>) -> str needs { std.sys.Stdio } fails { PromptError } {
+    match default {
+        .Some(def) => {
+            if !def.is_empty() {
+                write_stderr("${label} [${def}]: ")
+            } else {
+                write_stderr("${label}: ")
+            }
+        },
+        .None => write_stderr("${label}: "),
+    }
+    let line: str = read_stdin_line()?.trim()
+    if line.is_empty() {
+        match default {
+            .Some(def) => def.clone(),
+            .None => "",
+        }
+    } else {
+        line
+    }
+}
+
+/// Prompts for yes/no confirmation on stderr.
+pub fn prompt_confirm(message: str, default: bool) -> bool needs { std.sys.Stdio } fails { PromptError } {
+    let hint: str = if default { "[Y/n]" } else { "[y/N]" }
+    write_stderr("${message} ${hint}: ")
+    let line: str = ascii_lower(read_stdin_line()?.trim())
+    if line.is_empty() {
+        default
+    } else if line == "y" || line == "yes" {
+        true
+    } else {
+        false
+    }
+}
+
+/// Formats an RFC 3339 timestamp relative to `now`. Returns `date_str` if unparseable.
+pub fn humanize_time_ago(date_str: str, now: std.time.Timestamp) -> str {
+    let parsed: std.time.Timestamp = try {
+        std.time.parse_rfc3339(date_str)?
+    } catch {
+        Malformed { .. } => return date_str.clone(),
+    }
+    let secs: i64 = std.time.between(parsed, now).ns / 1_000_000_000i64
+    if secs < 60i64 {
+        return "just now"
+    }
+    let mins: i64 = secs / 60i64
+    if mins < 60i64 {
+        return if mins == 1i64 { "1 minute ago" } else { "${mins} minutes ago" }
+    }
+    let hours: i64 = mins / 60i64
+    if hours < 24i64 {
+        return if hours == 1i64 { "1 hour ago" } else { "${hours} hours ago" }
+    }
+    let days: i64 = hours / 24i64
+    if days < 30i64 {
+        return if days == 1i64 { "1 day ago" } else { "${days} days ago" }
+    }
+    let months: i64 = days / 30i64
+    if months < 12i64 {
+        return if months == 1i64 { "1 month ago" } else { "${months} months ago" }
+    }
+    let years: i64 = days / 365i64
+    if years == 1i64 { "1 year ago" } else { "${years} years ago" }
+}
+
+priv fn push_repeat(mut out: str, unit: str, count: u64) {
+    for _ in 0..count {
+        out.push(unit)
+    }
+}
+
+priv fn push_padded(mut out: str, text: str, width: u64) {
+    out.push(text)
+    if width > text.len() {
+        push_repeat(mut out, " ", width - text.len())
+    }
+}
+
+priv fn find_parent_name(all_branches: Vec<XataBranch>, parent_id: str) -> str {
+    for p in all_branches {
+        if p.id == parent_id {
+            return p.name.clone()
+        }
+    }
+    parent_id.clone()
+}
+
+/// Renders the Unicode branch listing table with mine/active indicators and optional ANSI color.
+pub fn render_branches_table(
+    all_branches: Vec<XataBranch>,
+    display_branches: Vec<XataBranch>,
+    prefix: str,
+    active_branch: Option<str>,
+    use_color: bool,
+    now: std.time.Timestamp,
+) -> str {
+    let max_name: u64 = 11u64
+    let max_parent: u64 = 6u64
+    let max_created: u64 = 10u64
+
+    let parents: Vec<str> = Vec.with_capacity(display_branches.len())
+    let created_strs: Vec<str> = Vec.with_capacity(display_branches.len())
+
+    for b in display_branches {
+        let parent_str: str = match b.parent_id {
+            .Some(pid) => find_parent_name(all_branches, pid),
+            .None => "-",
+        }
+        let created_str: str = match b.created_at {
+            .Some(ts) => humanize_time_ago(ts, now),
+            .None => "-",
+        }
+        if b.name.len() > max_name { max_name = b.name.len() }
+        if parent_str.len() > max_parent { max_parent = parent_str.len() }
+        if created_str.len() > max_created { max_created = created_str.len() }
+        parents.push(move parent_str)
+        created_strs.push(move created_str)
+    }
+
+    let width_name: u64 = max_name + 4u64
+    let out: str = ""
+
+    out.push("┌─")
+    push_repeat(mut out, "─", width_name)
+    out.push("─┬─")
+    push_repeat(mut out, "─", max_parent)
+    out.push("─┬─")
+    push_repeat(mut out, "─", max_created)
+    out.push("─┐\n")
+
+    out.push("│ ")
+    push_padded(mut out, "Branch Name", width_name)
+    out.push(" │ ")
+    push_padded(mut out, "Parent", max_parent)
+    out.push(" │ ")
+    push_padded(mut out, "Created At", max_created)
+    out.push(" │\n")
+
+    out.push("├─")
+    push_repeat(mut out, "─", width_name)
+    out.push("─┼─")
+    push_repeat(mut out, "─", max_parent)
+    out.push("─┼─")
+    push_repeat(mut out, "─", max_created)
+    out.push("─┤\n")
+
+    for i in 0..display_branches.len() {
+        let b: view XataBranch = display_branches[i]
+        let is_mine: bool = b.name.starts_with(prefix)
+        let is_active: bool = match active_branch {
+            .Some(act) => b.name == act,
+            .None => false,
+        }
+        let indicator: str = if is_active {
+            "[*]"
+        } else if is_mine {
+            " * "
+        } else {
+            "   "
+        }
+
+        out.push("│ ")
+        out.push(indicator)
+        out.push(" ")
+        if is_mine && use_color {
+            out.push("\x1b[1;32m")
+            out.push(b.name)
+            out.push("\x1b[0m")
+        } else {
+            out.push(b.name)
+        }
+        if max_name > b.name.len() {
+            push_repeat(mut out, " ", max_name - b.name.len())
+        }
+        out.push(" │ ")
+        push_padded(mut out, parents[i], max_parent)
+        out.push(" │ ")
+        push_padded(mut out, created_strs[i], max_created)
+        out.push(" │\n")
+    }
+
+    out.push("└─")
+    push_repeat(mut out, "─", width_name)
+    out.push("─┴─")
+    push_repeat(mut out, "─", max_parent)
+    out.push("─┴─")
+    push_repeat(mut out, "─", max_created)
+    out.push("─┘")
+
+    out
+}

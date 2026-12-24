@@ -1,0 +1,180 @@
+/// Per-repository local connection URL and last-VCS-ref cache (v2).
+namespace xatan
+
+pub const CACHE_VERSION: u8 = 2u8
+
+@derive(std.Json)
+pub struct XatanCache {
+    pub version: u8 = 0,
+    pub branches: Map<str, str> = Map.new(),
+    pub last_vcs_ref: Option<str> = .None,
+}
+
+pub fn XatanCache.empty() -> XatanCache {
+    XatanCache {
+        version: CACHE_VERSION,
+        branches: Map.new(),
+        last_vcs_ref: .None,
+    }
+}
+
+/// Computes FNV-1a 64-bit hash over `data`.
+@overflow(wrap)
+pub fn fnv1a_64(data: [u8]) -> u64 {
+    let hash: u64 = 0xcbf29ce484222325u64
+    for i in 0..data.len() {
+        hash = (hash ^ data[i].to_u64()) * 0x100000001b3u64
+    }
+    hash
+}
+
+/// Formats a `u64` as 16 lowercase hexadecimal digits.
+priv fn format_hex_u64(v: u64) -> str {
+    let out: str = std.text.with_capacity(16)
+    let shift: u64 = 60
+    for _ in 0..16 {
+        let nibble: u8 = ((v >> shift) & 15).to_u8()
+        let ch: u8 = if nibble < 10 { 48u8 + nibble } else { 87u8 + nibble }
+        out.push_byte(ch)
+        if shift >= 4 {
+            shift -= 4
+        }
+    }
+    out
+}
+
+/// Resolves the platform user cache directory, matching Rust's `dirs::cache_dir()`.
+pub fn cache_dir() -> Option<str> needs { std.sys.Env } {
+    if std.os.target() is .MacOs {
+        let home: str = std.sys.Env.var("HOME")?
+        if home.is_empty() { return .None }
+        return .Some(std.path.join(home, "Library/Caches"))
+    }
+    if std.os.target() is .Windows {
+        let local: str = std.sys.Env.var("LOCALAPPDATA")?
+        if local.is_empty() { return .None }
+        return .Some(local)
+    }
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(xdg) {
+        if !xdg.is_empty() && xdg.starts_with("/") {
+            return .Some(xdg)
+        }
+    }
+    let home: str = std.sys.Env.var("HOME")?
+    if home.is_empty() { return .None }
+    .Some(std.path.join(home, ".cache"))
+}
+
+/// Computes the deterministic cache filename for a repository root path.
+pub fn cache_filename_from(path_str: str) -> str {
+    let hash: u64 = fnv1a_64(std.bytes.of_str(path_str).view_of())
+    let repo_name: str = match std.path.file_name_view_in(std.path.host_flavor(), path_str) {
+        .Some(name) => {
+            if name.is_empty() { "root" } else { name.to_owned() }
+        },
+        .None => "root",
+    }
+    "${repo_name}_${format_hex_u64(hash)}.json"
+}
+
+/// Resolves `root` if possible and builds its cache filename.
+pub fn cache_filename(root: str) -> str needs { std.sys.Fs } {
+    let canonical: str = try {
+        std.sys.Fs.resolve(root)?
+    } catch {
+        std.sys.IoError { .. } => root.clone(),
+    }
+    cache_filename_from(canonical)
+}
+
+priv fn cache_path() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let base: str = cache_dir()?
+    let root: str = find_repo_root()?
+    let filename: str = cache_filename(root)
+    .Some(std.path.join(std.path.join(base, "xatan"), filename))
+}
+
+/// Parses cache JSON, returning an empty v2 cache on invalid JSON or version mismatch.
+pub fn parse_cache(content: str) -> XatanCache {
+    try {
+        let decoded: XatanCache = std.json.decode<XatanCache>(content)?
+        if decoded.version == CACHE_VERSION {
+            decoded
+        } else {
+            XatanCache.empty()
+        }
+    } catch {
+        std.json.Bad { .. } => XatanCache.empty(),
+    }
+}
+
+pub fn load_cache() -> XatanCache needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = cache_path() else { return XatanCache.empty() }
+    if !path_exists(path) {
+        return XatanCache.empty()
+    }
+    let content: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return XatanCache.empty(),
+        Malformed { .. } => return XatanCache.empty(),
+    }
+    parse_cache(content)
+}
+
+pub fn save_cache(cache: XatanCache) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = cache_path() else { return }
+    let parent: Option<str> = try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        NotFound {} => .None,
+    }
+    if parent is .Some(dir) {
+        if (try std.sys.Fs.make_dir_all(dir)).is_err() {
+            return
+        }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    std.json.encode_pretty_into<XatanCache>(cache, std.json.PrettyOptions { indent: 2, max_output: 0 }, mut out)
+    let text: str = try {
+        out.to_str()?
+    } catch {
+        Malformed { .. } => return,
+    }
+    let _ = try std.sys.write_text(path, text)
+}
+
+pub fn get_cached_url(branch_name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let cache: XatanCache = load_cache()
+    match cache.branches.get_view_str(branch_name) {
+        .Some(u) => .Some(u.to_owned()),
+        .None => .None,
+    }
+}
+
+pub fn set_cached_url(branch_name: str, url: str) needs { std.sys.Env, std.sys.Fs } {
+    let cache: XatanCache = load_cache()
+    cache.branches.insert(branch_name.clone(), url.clone())
+    save_cache(cache)
+}
+
+pub fn remove_cached_url(branch_name: str) needs { std.sys.Env, std.sys.Fs } {
+    let cache: XatanCache = load_cache()
+    if cache.branches.remove(branch_name) is .Some(_) {
+        save_cache(cache)
+    }
+}
+
+pub fn remove_cached_urls(branches: Vec<str>) needs { std.sys.Env, std.sys.Fs } {
+    if branches.is_empty() { return }
+    let cache: XatanCache = load_cache()
+    let changed: bool = false
+    for b in branches {
+        if cache.branches.remove(b) is .Some(_) {
+            changed = true
+        }
+    }
+    if changed {
+        save_cache(cache)
+    }
+}

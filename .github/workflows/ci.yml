@@ -10,23 +10,28 @@ permissions:
   contents: read
 
 jobs:
-  lint:
-    name: Lint & Format
+  check:
+    name: Check & Lint
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
 
-      - name: Install Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          components: clippy, rustfmt
+      - name: Install Blood toolchain
+        run: |
+          curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh
+          rm -f /tmp/blood-install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
-      - name: Check formatting
-        run: cargo fmt --check
+      - name: Fetch Blood dependencies
+        run: blood pkg fetch
 
-      - name: Run clippy
-        run: cargo clippy --all-targets -- -D warnings
+      - name: Check types and ownership
+        run: blood check
+
+      - name: Run linter
+        run: blood lint
 
   test:
     name: Test
@@ -39,8 +44,15 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
 
-      - name: Install Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@v1
+      - name: Install Blood toolchain
+        run: |
+          curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh
+          rm -f /tmp/blood-install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch Blood dependencies
+        run: blood pkg fetch
 
       - name: Run tests
-        run: cargo test --all-targets
+        run: blood test

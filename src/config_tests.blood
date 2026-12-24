@@ -1,0 +1,203 @@
+namespace xatan
+
+priv fn full_env() -> EnvInputs {
+    EnvInputs {
+        api_key: .Some("my-api-key"),
+        org: .Some("my-org"),
+        project: .Some("my-project"),
+        database_name: .Some("my-db"),
+        default_parent: .Some("my-parent"),
+    }
+}
+
+test "resolve_config_from uses all env vars" {
+    let resolved: ResolvedConfig = resolve_config_from(full_env(), .None, .None, .None, .None)?
+    assert resolved == ResolvedConfig {
+        org: "my-org",
+        project: "my-project",
+        database: "my-db",
+        default_parent: "my-parent",
+        api_key: "my-api-key",
+        post_create: .None,
+        auto_prune: true,
+    }
+}
+
+test "resolve_config_from reads file config when env vars absent" {
+    let cfg: XatanConfig = parse_config_json(
+        r#"{"org":"file-org","project":"file-project","database":"file-db","defaultParent":"file-parent"}"#,
+    )?
+    let env: EnvInputs = EnvInputs { api_key: .Some("my-api-key") }
+    let resolved: ResolvedConfig = resolve_config_from(env, .Some(cfg), .None, .None, .None)?
+    assert resolved == ResolvedConfig {
+        org: "file-org",
+        project: "file-project",
+        database: "file-db",
+        default_parent: "file-parent",
+        api_key: "my-api-key",
+        post_create: .None,
+        auto_prune: true,
+    }
+}
+
+test "resolve_config_from prefers env vars over file config" {
+    let cfg: XatanConfig = XatanConfig {
+        org: .Some("file-org"),
+        project: .Some("file-project"),
+        database: .Some("file-db"),
+        default_parent: .Some("file-parent"),
+    }
+    let env: EnvInputs = EnvInputs {
+        api_key: .Some("my-api-key"),
+        org: .Some("env-org"),
+        database_name: .Some("env-db"),
+    }
+    let resolved: ResolvedConfig = resolve_config_from(env, .Some(cfg), .None, .None, .None)?
+    assert resolved.org == "env-org"
+    assert resolved.project == "file-project"
+    assert resolved.database == "env-db"
+    assert resolved.default_parent == "file-parent"
+    assert resolved.auto_prune
+}
+
+test "resolve_config_from prefers XATA_DATABASE_NAME over XATA_DATABASE" {
+    let env1: EnvInputs = EnvInputs {
+        api_key: .Some("my-api-key"),
+        org: .Some("my-org"),
+        project: .Some("my-project"),
+        database_name: .Some("xata-db-name"),
+        database: .Some("xata-db-fallback"),
+    }
+    assert resolve_config_from(env1, .None, .None, .None, .None)?.database == "xata-db-name"
+
+    let env2: EnvInputs = EnvInputs {
+        api_key: .Some("my-api-key"),
+        org: .Some("my-org"),
+        project: .Some("my-project"),
+        database: .Some("xata-db-fallback"),
+    }
+    assert resolve_config_from(env2, .None, .None, .None, .None)?.database == "xata-db-fallback"
+}
+
+test "resolve_config_from fails with Organization ID when org missing" {
+    let env: EnvInputs = EnvInputs { api_key: .Some("my-api-key") }
+    let msg: str = try {
+        let _ = resolve_config_from(env, .None, .None, .None, .None)?
+        ""
+    } catch {
+        e => std.text.show(e),
+    }
+    assert msg.contains("Organization ID")
+}
+
+test "resolve_config_from fails with XATA_API_KEY when key missing" {
+    let env: EnvInputs = EnvInputs {
+        org: .Some("my-org"),
+        project: .Some("my-project"),
+        database_name: .Some("my-db"),
+    }
+    let msg: str = try {
+        let _ = resolve_config_from(env, .None, .None, .None, .None)?
+        ""
+    } catch {
+        e => std.text.show(e),
+    }
+    assert msg.contains("XATA_API_KEY")
+}
+
+test "parse_database_url extracts org, project, and db" {
+    let p1: (Option<str>, Option<str>, Option<str>) = parse_database_url("https://org123-proj456.us-east-1.xata.sh/db/mydb")
+    assert p1.0 == .Some("org123")
+    assert p1.1 == .Some("proj456")
+    assert p1.2 == .Some("mydb")
+
+    let p2: (Option<str>, Option<str>, Option<str>) = parse_database_url("https://org123-proj456.us-east-1.xata.sh/db/mydb:main")
+    assert p2.0 == .Some("org123")
+    assert p2.1 == .Some("proj456")
+    assert p2.2 == .Some("mydb")
+
+    let p3: (Option<str>, Option<str>, Option<str>) = parse_database_url("https://org123.xata.sh/db/mydb")
+    assert p3.0 == .Some("org123")
+    assert p3.1 == .None
+    assert p3.2 == .Some("mydb")
+}
+
+test "resolve_config_from uses autofill defaults" {
+    let env: EnvInputs = EnvInputs { api_key: .Some("my-api-key") }
+    let resolved: ResolvedConfig = resolve_config_from(env, .None, .Some("def-org"), .Some("def-proj"), .Some("def-db"))?
+    assert resolved.org == "def-org"
+    assert resolved.project == "def-proj"
+    assert resolved.database == "def-db"
+    assert resolved.default_parent == "main"
+}
+
+test "resolve_config_from resolves post_create from env, file, and priority" {
+    let env_only: EnvInputs = EnvInputs {
+        api_key: .Some("my-api-key"),
+        org: .Some("my-org"),
+        project: .Some("my-project"),
+        database_name: .Some("my-db"),
+        post_create: .Some("sh ./test_hook.sh"),
+    }
+    assert resolve_config_from(env_only, .None, .None, .None, .None)?.post_create == .Some("sh ./test_hook.sh")
+
+    let cfg: XatanConfig = XatanConfig {
+        org: .Some("file-org"),
+        project: .Some("file-project"),
+        database: .Some("file-db"),
+        post_create: .Some("sh ./file_hook.sh"),
+    }
+    let no_env_hook: EnvInputs = EnvInputs { api_key: .Some("my-api-key") }
+    assert resolve_config_from(no_env_hook, .Some(cfg.clone()), .None, .None, .None)?.post_create == .Some("sh ./file_hook.sh")
+
+    let env_override: EnvInputs = EnvInputs {
+        api_key: .Some("my-api-key"),
+        post_create: .Some("sh ./env_hook.sh"),
+    }
+    assert resolve_config_from(env_override, .Some(cfg), .None, .None, .None)?.post_create == .Some("sh ./env_hook.sh")
+}
+
+test "parse_config_json accepts all autoPrune aliases" {
+    let env: EnvInputs = EnvInputs { api_key: .Some("my-api-key") }
+    let jsons: Vec<str> = [
+        r#"{"org":"o","project":"p","database":"d","autoPrune":false}"#,
+        r#"{"org":"o","project":"p","database":"d","pruneOnCreate":false}"#,
+        r#"{"org":"o","project":"p","database":"d","auto_prune":false}"#,
+        r#"{"org":"o","project":"p","database":"d","prune_on_create":false}"#,
+        r#"{"org":"o","project":"p","database":"d","prune":false}"#,
+    ]
+    for raw in jsons {
+        let cfg: XatanConfig = parse_config_json(raw)?
+        let resolved: ResolvedConfig = resolve_config_from(env, .Some(cfg), .None, .None, .None)?
+        assert !resolved.auto_prune
+    }
+}
+
+test "resolve_config_from applies auto_prune env override" {
+    let cfg: XatanConfig = XatanConfig {
+        org: .Some("file-org"),
+        project: .Some("file-project"),
+        database: .Some("file-db"),
+        auto_prune: .Some(true),
+    }
+    let env: EnvInputs = EnvInputs {
+        api_key: .Some("my-api-key"),
+        org: .Some("my-org"),
+        project: .Some("my-project"),
+        database_name: .Some("my-db"),
+        auto_prune: .Some("false"),
+    }
+    assert !resolve_config_from(env, .Some(cfg), .None, .None, .None)?.auto_prune
+}
+
+test "resolve_config_from falls back past unparseable auto_prune env" {
+    let env: EnvInputs = EnvInputs {
+        api_key: .Some("my-api-key"),
+        org: .Some("my-org"),
+        project: .Some("my-project"),
+        database_name: .Some("my-db"),
+        auto_prune: .Some("invalid"),
+        prune_on_create: .Some("false"),
+    }
+    assert !resolve_config_from(env, .None, .None, .None, .None)?.auto_prune
+}

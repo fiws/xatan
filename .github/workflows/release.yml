@@ -33,28 +33,23 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
 
-      - name: Install cross-compiler
-        if: matrix.target == 'aarch64-unknown-linux-gnu'
+      - name: Install Blood toolchain
         run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu
+          curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh
+          rm -f /tmp/blood-install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
-      - name: Install Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          target: ${{ matrix.target }}
+      - name: Fetch Blood dependencies
+        run: blood pkg fetch
 
       - name: Build release binary
-        run: cargo build --release --target ${{ matrix.target }}
+        run: blood build xatan.main -o xatan --target ${{ matrix.target }}
         shell: bash
-        env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
 
       - name: Package (Unix)
         run: |
-          cd target/${{ matrix.target }}/release
-          tar -czf ../../../${{ matrix.archive_name }} xatan
-          cd ../../..
+          tar -czf ${{ matrix.archive_name }} xatan
           sha256sum ${{ matrix.archive_name }} > ${{ matrix.archive_name }}.sha256
 
       - name: Upload artifact

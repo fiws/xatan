@@ -1,0 +1,820 @@
+/// CLI entrypoint and subcommand orchestration for `xatan`.
+namespace xatan
+
+pub const NO_BRANCH_SUFFIX: str = "nobranch"
+pub const APP_NAME: str = "xatan"
+pub const APP_VERSION: str = "0.1.7"
+pub const APP_ABOUT: str = "Developer-centric helper for isolated, conflict-free Xata database branch orchestration"
+
+@derive(std.Eq, std.Show, Copy, cli.Value)
+pub enum CompletionShell {
+    Bash,
+    Zsh,
+    Fish,
+}
+
+@derive(cli.Command)
+@cli.Command(
+    name: "xatan",
+    version: "0.1.7",
+    about: "Developer-centric helper for isolated, conflict-free Xata database branch orchestration",
+)
+pub enum Cli {
+    /// Sets up the workspace configuration file (.xatanrc)
+    Init,
+
+    /// Outputs the resolved developer identity
+    Whoami,
+
+    /// Resolves and prints the connection URL for a database branch
+    Url {
+        /// The suffix of the target branch. Defaults to the current VCS ref, then the cached ref, then `nobranch`.
+        @cli.Command(positional: true, value_name: "NAME")
+        name: Option<str>,
+
+        /// Do not auto-create the branch in Xata if it does not exist
+        @cli.Command(long: "no-create")
+        no_create: bool,
+
+        /// The parent branch to clone from if creating
+        @cli.Command(long: "parent", value_name: "BRANCH")
+        parent: Option<str>,
+
+        /// Skip executing the post-creation database hook
+        @cli.Command(long: "skip-post-create")
+        skip_post_create: bool,
+
+        /// Run prune in background when dynamically creating a branch (default)
+        @cli.Command(long: "prune")
+        prune: bool,
+
+        /// Do not run prune in background when dynamically creating a branch
+        @cli.Command(long: "no-prune", alias: "skip-prune")
+        no_prune: bool,
+    },
+
+    /// Creates a new isolated Xata branch prefixed with your identity
+    Create {
+        /// The clean suffix of the branch to create
+        @cli.Command(positional: true, value_name: "NAME")
+        name: str,
+
+        /// Parent branch to clone from
+        @cli.Command(long: "parent", value_name: "BRANCH")
+        parent: Option<str>,
+
+        /// Skip executing the post-creation database hook
+        @cli.Command(long: "skip-post-create")
+        skip_post_create: bool,
+    },
+
+    /// Lists project database branches, showing only your own by default
+    List {
+        /// Only show branches matching your developer prefix [default]
+        @cli.Command(long: "mine", conflicts: "all")
+        mine: bool,
+
+        /// Show all branches, including other developers
+        @cli.Command(long: "all", conflicts: "mine")
+        all: bool,
+    },
+
+    /// Re-creates (re-clones) a branch from a parent, tearing down the old one
+    Recreate {
+        /// The suffix of the branch to recreate. Defaults to current Git branch counterpart.
+        @cli.Command(positional: true, value_name: "NAME")
+        name: Option<str>,
+
+        /// The parent branch to recreate from
+        @cli.Command(long: "from", value_name: "BRANCH")
+        from: Option<str>,
+
+        /// Bypass safety confirmation prompt
+        @cli.Command(short: "y", long: "yes")
+        yes: bool,
+
+        /// Skip executing the post-creation database hook
+        @cli.Command(long: "skip-post-create")
+        skip_post_create: bool,
+    },
+
+    /// Deletes a developer branch safely
+    Delete {
+        /// The suffix of the branch to delete. Defaults to current Git branch counterpart.
+        @cli.Command(positional: true, value_name: "NAME")
+        name: Option<str>,
+
+        /// Bypass safety confirmation prompt
+        @cli.Command(short: "y", long: "yes")
+        yes: bool,
+    },
+
+    /// Runs native psql with authenticated credentials for the resolved branch
+    Psql {
+        /// The branch suffix to connect to. Defaults to the current VCS branch counterpart.
+        @cli.Command(long: "branch", value_name: "NAME")
+        branch: Option<str>,
+
+        /// Arguments passed directly to native psql
+        @cli.Command(positional: true, value_name: "PSQL_ARGS", trailing_var_arg: true, allow_hyphen_values: true)
+        args: Vec<str>,
+    },
+
+    /// Launches an interactive psql connection targeting the resolved branch
+    Shell {
+        /// The suffix of the branch to open. Defaults to current VCS branch counterpart.
+        @cli.Command(positional: true, value_name: "NAME")
+        name: Option<str>,
+    },
+
+    /// Deletes all branches that do not have an equivalent in the local VCS anymore
+    Prune {
+        /// Bypass safety confirmation prompt
+        @cli.Command(short: "y", long: "yes")
+        yes: bool,
+    },
+
+    /// Run a post-create hook, waiting for database to be ready (internal / hidden)
+    @cli.Command(hidden: true)
+    RunCreateHook {
+        /// The hook command to execute
+        @cli.Command(long: "command")
+        command: str,
+
+        /// The database connection URL
+        @cli.Command(long: "connection-url")
+        connection_url: str,
+
+        /// The name of the database branch
+        @cli.Command(long: "branch-name")
+        branch_name: str,
+
+        /// The parent branch name
+        @cli.Command(long: "parent-branch")
+        parent_branch: str,
+    },
+
+    /// Generate shell autocompletions
+    Completions {
+        /// Shell to generate completions for (bash, zsh, fish)
+        @cli.Command(positional: true, value_name: "SHELL")
+        shell: CompletionShell,
+    },
+}
+
+@derive(std.Eq)
+pub enum CliError {
+    NotFound { message: str },
+    Aborted,
+    Failed { message: str },
+}
+
+impl std.Show for CliError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .NotFound { message } => s.push(message),
+            .Aborted => s.push("Operation aborted."),
+            .Failed { message } => s.push(message),
+        }
+    }
+}
+
+/// Resolves `<prefix>-<suffix>` from explicit, VCS, and optional fallback suffix sources.
+/// Returns `(full_branch_name, used_fallback)`.
+pub fn resolve_target_branch_from_sources(
+    prefix: str,
+    name_arg: Option<str>,
+    vcs_ref: Option<str>,
+    missing_vcs_fallback: Option<str>,
+) -> (str, bool) fails { CliError } {
+    let raw_suffix: str = ""
+    let used_fallback: bool = false
+    if name_arg is .Some(name) {
+        raw_suffix = name.clone()
+    } else if vcs_ref is .Some(r) {
+        raw_suffix = r.clone()
+    } else if missing_vcs_fallback is .Some(fb) {
+        raw_suffix = fb.clone()
+        used_fallback = true
+    } else {
+        fail CliError.Failed {
+            message: "Failed to query current Git branch or Jujutsu revision. Please specify branch name argument.",
+        }
+    }
+
+    let suffix: str = slugify(raw_suffix)
+    if suffix.is_empty() {
+        fail CliError.Failed { message: "Resolved target branch suffix is empty" }
+    }
+    if suffix == prefix || suffix.starts_with("${prefix}-") {
+        (suffix, used_fallback)
+    } else {
+        ("${prefix}-${suffix}", used_fallback)
+    }
+}
+
+priv fn resolve_target_branch(name_arg: Option<str>) -> str needs { std.sys.Env, std.sys.Process } fails { IdentityError, CliError } {
+    let prefix: str = resolve_identity()?
+    let vcs_ref: Option<str> = match name_arg {
+        .Some(_) => .None,
+        .None => current_vcs_ref(),
+    }
+    let res: (str, bool) = resolve_target_branch_from_sources(prefix, name_arg, vcs_ref, .None)?
+    res.0
+}
+
+priv fn resolve_url_target_branch(
+    name_arg: Option<str>,
+    mut cache: XatanCache,
+) -> (str, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { IdentityError, CliError } {
+    let prefix: str = resolve_identity()?
+    let vcs_ref: Option<str> = match name_arg {
+        .Some(_) => .None,
+        .None => current_vcs_ref(),
+    }
+    let fallback: Option<str> = match cache.last_vcs_ref {
+        .Some(r) => .Some(r.clone()),
+        .None => .Some(NO_BRANCH_SUFFIX),
+    }
+    let res: (str, bool) = resolve_target_branch_from_sources(prefix, name_arg, vcs_ref, fallback)?
+    if vcs_ref is .Some(r) {
+        let changed: bool = match cache.last_vcs_ref {
+            .Some(prev) => prev != r,
+            .None => true,
+        }
+        if changed {
+            cache.last_vcs_ref = .Some(r.clone())
+            save_cache(cache)
+        }
+    }
+    res
+}
+
+priv fn fetch_and_cache_url(
+    client: XataClient,
+    branch_id: str,
+    branch_name: str,
+    db_name: str,
+) -> str needs { http.Client, std.sys.Env, std.sys.Fs } fails { XataError } {
+    let conn_str: str = client.get_branch_connection_string(branch_id)?
+    let rewritten: str = rewrite_connection_string(conn_str, db_name)
+    set_cached_url(branch_name, rewritten)
+    rewritten
+}
+
+priv fn run_hook_if_configured(
+    config: ResolvedConfig,
+    skip_post_create: bool,
+    connection_url: str,
+    branch_name: str,
+    parent_branch: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { HookError } {
+    let .Some(command) = resolve_hook_command(config, skip_post_create) else { return }
+    if is_interactive_tty() {
+        log_info("Running post-creation hook: ${command}")
+    }
+    let ctx: HookContext = HookContext {
+        command,
+        connection_url: connection_url.clone(),
+        branch_name: branch_name.clone(),
+        parent_branch: parent_branch.clone(),
+    }
+    run_post_create_hook(ctx, config, false)?
+}
+
+priv fn log_create_start(branch_name: str, parent_branch: str, has_hook: bool) needs { std.sys.Stdio } {
+    if !is_interactive_tty() && has_hook {
+        log_info("Creating branch '${branch_name}' from '${parent_branch}' (running create hook in background)")
+    } else {
+        log_info("Creating branch '${branch_name}' from '${parent_branch}'...")
+    }
+}
+
+priv fn confirm_or_abort(message: str, default: bool) needs { std.sys.Stdio } fails { CliError } {
+    let ok: bool = try {
+        prompt_confirm(message, default)?
+    } catch {
+        PromptError.Cancelled => false,
+        PromptError.Failed { .. } => false,
+    }
+    if !ok {
+        fail CliError.Aborted
+    }
+}
+
+/// Builds the argument list passed to `psql` with the authenticated URL appended.
+pub fn psql_args(connection_url: str, extra: Vec<str>) -> Vec<str> {
+    let argv: Vec<str> = Vec.with_capacity(extra.len() + 1u64)
+    for a in extra {
+        argv.push(a.clone())
+    }
+    argv.push(connection_url.clone())
+    argv
+}
+
+priv fn run_psql(
+    name: Option<str>,
+    args: Vec<str>,
+) -> u8 needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process } fails { ConfigError, IdentityError, XataError, CliError, std.sys.IoError } {
+    let config: ResolvedConfig = resolve_config()?
+    let branch_name: str = resolve_target_branch(name)?
+
+    let url: str = match get_cached_url(branch_name) {
+        .Some(cached) => cached,
+        .None => {
+            let client: XataClient = XataClient.new(config)
+            let .Some(branch) = client.get_branch(branch_name)? else {
+                fail CliError.NotFound { message: "Branch '${branch_name}' does not exist." }
+            }
+            fetch_and_cache_url(client, branch.id, branch_name, config.database)?
+        },
+    }
+
+    let .Some(psql_path) = std.sys.which("psql", .BinaryOnly) else {
+        fail CliError.Failed { message: "Failed to execute psql: 'psql' not found in PATH" }
+    }
+    let cmd: std.sys.Command = std.sys.command(psql_path)
+    for a in psql_args(url, args) {
+        std.sys.arg(mut cmd, a)
+    }
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: .Inherit,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let child: std.sys.IoChild = std.sys.spawn_io(cmd, opts)?
+    exit_code_of(child.wait()?)
+}
+
+priv fn run_init() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { PromptError, CliError, std.sys.IoError } {
+    let defaults: (Option<str>, Option<str>, Option<str>) = get_xata_defaults()
+    std.sys.Stdio.eprintln("xatan init")
+
+    let org: str = prompt_text("Organization ID", defaults.0)?.trim()
+    let project: str = prompt_text("Project ID", defaults.1)?.trim()
+    let database: str = prompt_text("Database Name", defaults.2)?.trim()
+    if org.is_empty() || project.is_empty() || database.is_empty() {
+        fail CliError.Failed { message: "Organization ID, Project ID, and Database Name are all required fields." }
+    }
+
+    let .Some(root) = find_repo_root() else {
+        fail CliError.Failed { message: "Failed to resolve repository root" }
+    }
+    let config_path: str = std.path.join(root, ".xatanrc")
+    let payload: XatanConfig = XatanConfig {
+        org: .Some(org),
+        project: .Some(project),
+        database: .Some(database),
+        default_parent: .Some("main"),
+        post_create: .None,
+        auto_prune: .None,
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    std.json.encode_pretty_into<XatanConfig>(payload, std.json.PrettyOptions { indent: 2u64, max_output: 0u64 }, mut out)
+    let json_text: str = try {
+        out.to_str()?
+    } catch {
+        Malformed { at } => fail CliError.Failed { message: "Failed to serialize config: invalid UTF-8 at byte ${at}" },
+    }
+    std.sys.write_text(config_path, json_text)?
+    std.sys.Stdio.eprintln("Successfully initialized .xatanrc!")
+}
+
+priv fn run_url(
+    name: Option<str>,
+    no_create: bool,
+    parent: Option<str>,
+    skip_post_create: bool,
+    prune: bool,
+    no_prune: bool,
+) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { ConfigError, IdentityError, XataError, HookError, CliError, std.sys.IoError } {
+    let config: ResolvedConfig = resolve_config()?
+    let auto_prune: bool = if no_prune {
+        false
+    } else if prune {
+        true
+    } else {
+        config.auto_prune
+    }
+
+    let url_cache: XatanCache = load_cache()
+    let resolution: (str, bool) = resolve_url_target_branch(name, mut url_cache)?
+    let branch_name: str = resolution.0
+    if resolution.1 {
+        log_warn("Could not determine the current Git branch or Jujutsu revision; using '${branch_name}' as the database branch.")
+    }
+
+    if url_cache.branches.get_view_str(branch_name) is .Some(cached_url) {
+        write_stdout_line(cached_url)?
+        return
+    }
+
+    let client: XataClient = XataClient.new(config)
+    if client.get_branch(branch_name)? is .Some(branch) {
+        let url: str = fetch_and_cache_url(client, branch.id, branch_name, config.database)?
+        write_stdout_line(url)?
+        return
+    }
+
+    if no_create {
+        fail CliError.NotFound {
+            message: "Branch '${branch_name}' does not exist. Omit --no-create to create it dynamically.",
+        }
+    }
+
+    let parent_branch: str = match parent {
+        .Some(p) => p.clone(),
+        .None => config.default_parent.clone(),
+    }
+    let parent_id: str = client.resolve_parent_id(parent_branch)
+    let has_hook: bool = resolve_hook_command(config, skip_post_create) is .Some(_)
+    log_create_start(branch_name, parent_branch, has_hook)
+
+    let created: XataBranch = client.create_branch(branch_name, .Some(parent_id))?
+    if is_interactive_tty() {
+        log_info("Branch created.")
+    }
+
+    let rewritten: str = fetch_and_cache_url(client, created.id, branch_name, config.database)?
+
+    if auto_prune {
+        if is_interactive_tty() {
+            log_info("Running prune in background...")
+        }
+        let _ = try {
+            spawn_background_prune()?
+        } catch {
+            e => log_warn("Failed to spawn background prune: ${e}"),
+        }
+    }
+
+    run_hook_if_configured(config, skip_post_create, rewritten, branch_name, parent_branch)?
+    write_stdout_line(rewritten)?
+}
+
+priv fn run_create(
+    name: str,
+    parent: Option<str>,
+    skip_post_create: bool,
+) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { ConfigError, IdentityError, XataError, HookError, CliError, std.sys.IoError } {
+    let config: ResolvedConfig = resolve_config()?
+    let branch_name: str = resolve_target_branch(.Some(name.clone()))?
+
+    let client: XataClient = XataClient.new(config)
+    if client.get_branch(branch_name)? is .Some(_) {
+        log_warn("Branch '${branch_name}' already exists.")
+        write_stdout_line(branch_name)?
+        return
+    }
+
+    let parent_branch: str = match parent {
+        .Some(p) => p.clone(),
+        .None => config.default_parent.clone(),
+    }
+    let parent_id: str = client.resolve_parent_id(parent_branch)
+    let has_hook: bool = resolve_hook_command(config, skip_post_create) is .Some(_)
+    log_create_start(branch_name, parent_branch, has_hook)
+
+    let created: XataBranch = client.create_branch(branch_name, .Some(parent_id))?
+    if is_interactive_tty() {
+        log_info("Branch created.")
+    }
+
+    if has_hook {
+        let conn_url: Option<str> = try {
+            .Some(fetch_and_cache_url(client, created.id, branch_name, config.database)?)
+        } catch {
+            XataError.Api { .. } => .None,
+            XataError.Http { .. } => .None,
+            XataError.Parse { .. } => .None,
+        }
+        match conn_url {
+            .Some(url) => run_hook_if_configured(config, skip_post_create, url, branch_name, parent_branch)?,
+            .None => log_warn("Skipping post-creation hook because database connection URL could not be retrieved."),
+        }
+    }
+
+    write_stdout_line(branch_name)?
+}
+
+priv fn run_list(
+    all: bool,
+) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { ConfigError, IdentityError, XataError, std.sys.IoError } {
+    let config: ResolvedConfig = resolve_config()?
+    let prefix: str = resolve_identity()?
+    let client: XataClient = XataClient.new(config)
+    let branches: Vec<XataBranch> = client.list_branches()?
+
+    let display: Vec<XataBranch> = [b.clone() for b in branches if all || b.name.starts_with(prefix)]
+    display.sort_by({ a, b =>
+        let a_mine: bool = a.name.starts_with(prefix)
+        let b_mine: bool = b.name.starts_with(prefix)
+        if a_mine != b_mine {
+            if a_mine { std.Ordering.Less } else { std.Ordering.Greater }
+        } else {
+            std.Ord.cmp(a.name, b.name)
+        }
+    })
+
+    if display.is_empty() {
+        write_stdout_line("No branches found.")?
+        return
+    }
+
+    let active_branch: Option<str> = try {
+        .Some(resolve_target_branch(.None)?)
+    } catch {
+        IdentityError.NotFound => .None,
+        CliError.NotFound { .. } => .None,
+        CliError.Aborted => .None,
+        CliError.Failed { .. } => .None,
+    }
+    let table: str = render_branches_table(branches, display, prefix, active_branch, stdout_is_color(), std.sys.Clock.wall())
+    write_stdout_line(table)?
+}
+
+priv fn run_recreate(
+    name: Option<str>,
+    from: Option<str>,
+    yes: bool,
+    skip_post_create: bool,
+) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { ConfigError, IdentityError, XataError, HookError, CliError } {
+    let config: ResolvedConfig = resolve_config()?
+    let branch_name: str = resolve_target_branch(name)?
+    let from_parent: str = match from {
+        .Some(p) => p.clone(),
+        .None => config.default_parent.clone(),
+    }
+
+    if !yes {
+        confirm_or_abort("Recreate branch '${branch_name}'? This will delete ALL its data and re-branch from '${from_parent}'.", true)?
+    }
+
+    let client: XataClient = XataClient.new(config)
+    let from_parent_id: str = client.resolve_parent_id(from_parent)
+    let has_hook: bool = resolve_hook_command(config, skip_post_create) is .Some(_)
+    if !is_interactive_tty() && has_hook {
+        log_info("Recreating '${branch_name}' (running create hook in background)")
+    } else {
+        log_info("Recreating '${branch_name}'...")
+    }
+
+    let del_err: Option<XataError> = try {
+        client.delete_branch(branch_name)?
+        .None
+    } catch {
+        e => if e.is_not_found() { .None } else { .Some(e) },
+    }
+    if del_err is .Some(e) {
+        fail e
+    }
+    remove_cached_url(branch_name)
+
+    let created: XataBranch = client.create_branch(branch_name, .Some(from_parent_id))?
+    if is_interactive_tty() {
+        log_info("Recreation complete.")
+    }
+
+    let conn_url: Option<str> = try {
+        .Some(fetch_and_cache_url(client, created.id, branch_name, config.database)?)
+    } catch {
+        XataError.Api { .. } => .None,
+        XataError.Http { .. } => .None,
+        XataError.Parse { .. } => .None,
+    }
+    match conn_url {
+        .Some(url) => run_hook_if_configured(config, skip_post_create, url, branch_name, from_parent)?,
+        .None => {
+            if has_hook {
+                log_warn("Skipping post-creation hook because database connection URL could not be retrieved.")
+            }
+        },
+    }
+}
+
+priv fn run_delete(
+    name: Option<str>,
+    yes: bool,
+) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ConfigError, IdentityError, XataError, CliError } {
+    let config: ResolvedConfig = resolve_config()?
+    let branch_name: str = resolve_target_branch(name)?
+
+    if !yes {
+        confirm_or_abort("Permanently delete branch '${branch_name}'?", false)?
+    }
+
+    let client: XataClient = XataClient.new(config)
+    log_info("Deleting branch '${branch_name}'...")
+    client.delete_branch(branch_name)?
+    remove_cached_url(branch_name)
+    log_info("Branch deleted.")
+}
+
+priv fn run_prune(
+    yes: bool,
+) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ConfigError, IdentityError, VcsError, XataError, CliError } {
+    let config: ResolvedConfig = resolve_config()?
+    let prefix: str = resolve_identity()?
+    let local_equivalents: Set<str> = local_vcs_equivalents()?
+    let client: XataClient = XataClient.new(config)
+    let branches: Vec<XataBranch> = client.list_branches()?
+
+    let stale_names: Vec<str> = []
+    let stale_ids: Vec<str> = []
+    let prefix_dash: str = "${prefix}-"
+    let prefix_slug: str = slugify(prefix)
+    for b in branches {
+        let is_mine: bool = b.name == prefix || b.name.starts_with(prefix_dash)
+        if !is_mine {
+            continue
+        }
+        let is_local: bool = if b.name == prefix {
+            local_equivalents.contains(prefix_slug)
+        } else {
+            let tail: view str = b.name[(prefix.len() + 1)..b.name.len()]
+            local_equivalents.contains(slugify(tail.to_owned()))
+        }
+        if !is_local {
+            stale_names.push(b.name.clone())
+            stale_ids.push(b.id.clone())
+        }
+    }
+
+    if stale_names.is_empty() {
+        log_info("No branches to prune.")
+        return
+    }
+
+    if !yes {
+        std.sys.Stdio.eprintln("The following remote branches do not exist in your local VCS:")
+        for name in stale_names {
+            std.sys.Stdio.eprintln("  - ${name}")
+        }
+        confirm_or_abort("Permanently delete these ${stale_names.len()} branches?", false)?
+    }
+
+    log_info("Pruning ${stale_names.len()} branches...")
+    let results: Vec<Result<(), XataError>> = client.delete_branches_by_ids(stale_ids)
+    let deleted: Vec<str> = []
+    let failed: bool = false
+    for i in 0..results.len() {
+        match results[i] {
+            .Ok(()) => deleted.push(stale_names[i].clone()),
+            .Err(e) => {
+                log_error("API Error deleting branch '${stale_names[i]}': ${e}")
+                failed = true
+            },
+        }
+    }
+    remove_cached_urls(deleted)
+    if failed {
+        fail CliError.Failed { message: "One or more branches failed to prune." }
+    }
+    log_info("Successfully pruned ${deleted.len()} branches.")
+}
+
+pub fn build_cli_spec() -> cli.Spec {
+    let spec: cli.Spec = cli.root(APP_NAME.clone(), APP_ABOUT.clone())
+    cli.Command.spec<Cli>(mut spec, cli.ROOT_CMD)
+    spec
+}
+
+priv fn run_completions(shell: CompletionShell) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let target: cli.Shell = match shell {
+        .Bash => cli.Shell.Bash,
+        .Zsh => cli.Shell.Zsh,
+        .Fish => cli.Shell.Fish,
+    }
+    let script: str = cli.complete(build_cli_spec(), target)
+    let bytes: Vec<u8> = std.bytes.of_str(script)
+    std.sys.Stdio.write_out(bytes.view_of())?
+}
+
+priv fn run_cli(
+    cmd: Cli,
+) -> u8 needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { ConfigError, IdentityError, XataError, VcsError, HookError, PromptError, CliError, std.sys.IoError } {
+    match cmd {
+        .Init => { run_init()?; 0u8 },
+        .Whoami => { write_stdout_line(resolve_identity()?)?; 0u8 },
+        .Url { name, no_create, parent, skip_post_create, prune, no_prune } => {
+            run_url(name, no_create, parent, skip_post_create, prune, no_prune)?; 0u8
+        },
+        .Create { name, parent, skip_post_create } => {
+            run_create(name, parent, skip_post_create)?; 0u8
+        },
+        .List { mine: _, all } => { run_list(all)?; 0u8 },
+        .Recreate { name, from, yes, skip_post_create } => {
+            run_recreate(name, from, yes, skip_post_create)?; 0u8
+        },
+        .Delete { name, yes } => { run_delete(name, yes)?; 0u8 },
+        .Psql { branch, args } => run_psql(branch, args)?,
+        .Shell { name } => run_psql(name, [])?,
+        .Prune { yes } => { run_prune(yes)?; 0u8 },
+        .RunCreateHook { command, connection_url, branch_name, parent_branch } => {
+            let config: ResolvedConfig = resolve_config()?
+            let ctx: HookContext = HookContext {
+                command: command.clone(),
+                connection_url: connection_url.clone(),
+                branch_name: branch_name.clone(),
+                parent_branch: parent_branch.clone(),
+            }
+            run_post_create_hook(ctx, config, true)?
+            0
+        },
+        .Completions { shell } => { run_completions(shell)?; 0 },
+    }
+}
+
+priv fn run_main_cmd(
+    cmd: Cli,
+) -> u8 needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    try {
+        run_cli(cmd)?
+    } catch {
+        ConfigError.CurrentDir { message } => {
+            log_error("Authentication / Config Missing: Failed to read current directory: ${message}")
+            3
+        },
+        ConfigError.ReadFile { path, message } => {
+            log_error("Authentication / Config Missing: Failed to read config file ${path}: ${message}")
+            3
+        },
+        ConfigError.ParseFile { path, message } => {
+            log_error("Authentication / Config Missing: Failed to parse config file ${path}: ${message}")
+            3
+        },
+        ConfigError.MissingApiKey => {
+            log_error("Authentication / Config Missing: XATA_API_KEY environment variable is missing or empty")
+            3
+        },
+        ConfigError.MissingOrg => {
+            log_error("Authentication / Config Missing: Organization ID (org) could not be resolved")
+            3
+        },
+        ConfigError.MissingProject => {
+            log_error("Authentication / Config Missing: Project ID (project) could not be resolved")
+            3
+        },
+        ConfigError.MissingDatabase => {
+            log_error("Authentication / Config Missing: Database name (database) could not be resolved")
+            3
+        },
+        CliError.NotFound { message } => {
+            log_error(message)
+            2
+        },
+        CliError.Aborted => {
+            log_error("Operation aborted.")
+            1
+        },
+        CliError.Failed { message } => {
+            log_error(message)
+            1
+        },
+        IdentityError.NotFound => {
+            log_error("Failed to resolve any valid identity fallback")
+            1
+        },
+        XataError.Api { status, message } => {
+            log_error("API Error: Xata API error (${status}): ${message}")
+            1
+        },
+        XataError.Http { message } => {
+            log_error("API Error: HTTP request failed: ${message}")
+            1
+        },
+        XataError.Parse { message } => {
+            log_error("API Error: Failed to parse response: ${message}")
+            1
+        },
+        VcsError.NoRepository => {
+            log_error("No local VCS repository (.git or .jj) found in the current directory or its parent directories.")
+            1
+        },
+        HookError.Message { text } => {
+            log_error("Error executing post-creation hook: ${text}")
+            1
+        },
+        PromptError.Cancelled => {
+            log_error("Operation cancelled.")
+            1
+        },
+        PromptError.Failed { message } => {
+            log_error("Prompt failed: ${message}")
+            1
+        },
+        std.sys.IoError { kind, path } => {
+            log_error("${kind.message()}: ${path}")
+            1
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { http.Client.Host } {
+        cli.run_as<Cli>(APP_NAME, APP_VERSION, { cmd => run_main_cmd(cmd) })
+    }
+}

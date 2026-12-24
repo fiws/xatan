@@ -1,0 +1,467 @@
+/// Connection URL rewriting, database readiness polling, post-create hooks, and background prune.
+namespace xatan
+
+@derive(std.Eq)
+pub enum HookError {
+    Message { text: str },
+}
+
+impl std.Show for HookError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Message { text } => s.push(text),
+        }
+    }
+}
+
+priv fn find_byte_from(s: str, ch: u8, from: u64) -> Option<u64> {
+    for i in from..s.len() {
+        if s.byte(i) == ch {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Rewrites the database path segment and ensures `sslmode=require` when omitted.
+pub fn rewrite_connection_string(conn_str: str, db_name: str) -> str {
+    let scheme_idx: Option<u64> = try {
+        .Some(conn_str.find("://")?)
+    } catch {
+        NotFound {} => .None,
+    }
+    let .Some(s_idx) = scheme_idx else { return conn_str.clone() }
+    let rest_start: u64 = s_idx + 3
+    let .Some(slash_pos) = find_byte_from(conn_str, '/', rest_start) else { return conn_str.clone() }
+    let path_start: u64 = slash_pos + 1
+    let len: u64 = conn_str.len()
+
+    let q_pos: Option<u64> = find_byte_from(conn_str, '?', path_start)
+    let f_pos: Option<u64> = find_byte_from(conn_str, '#', path_start)
+    let suffix_start: u64 = match (q_pos, f_pos) {
+        (.Some(q), .Some(f)) => if q < f { q } else { f },
+        (.Some(q), .None) => q,
+        (.None, .Some(f)) => f,
+        (.None, .None) => len,
+    }
+
+    let frag_start: u64 = find_byte_from(conn_str, '#', suffix_start) ?? len
+    let query: view str = conn_str[suffix_start..frag_start]
+    let fragment: view str = conn_str[frag_start..len]
+
+    let has_ssl_mode: bool = false
+    if suffix_start < frag_start && conn_str.byte(suffix_start) == '?' {
+        let params: view str = conn_str[(suffix_start + 1)..frag_start]
+        for p in params.to_owned().split("&") {
+            if p == "sslmode" || p.starts_with("sslmode=") {
+                has_ssl_mode = true
+                break
+            }
+        }
+    }
+
+    let out: str = std.text.with_capacity(len + db_name.len() + 17)
+    let authority_prefix: view str = conn_str[0..slash_pos]
+    out.push(authority_prefix)
+    out.push("/")
+    out.push(db_name)
+    out.push(query)
+    if !has_ssl_mode {
+        if suffix_start == frag_start {
+            out.push("?")
+        } else {
+            let last: u8 = conn_str.byte(frag_start - 1)
+            if last != '?' && last != '&' {
+                out.push("&")
+            }
+        }
+        out.push("sslmode=require")
+    }
+    out.push(fragment)
+    out
+}
+
+/// Parses `(host, port)` from a PostgreSQL connection URL, defaulting port to `5432`.
+pub fn parse_host_port(connection_url: str) -> Option<(str, u16)> {
+    let s_idx: u64 = try {
+        connection_url.find("://")?
+    } catch {
+        NotFound {} => return .None,
+    }
+    let auth_start: u64 = s_idx + 3
+    let auth_end: u64 = connection_url.len()
+    for i in auth_start..connection_url.len() {
+        let b: u8 = connection_url.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            auth_end = i
+            break
+        }
+    }
+    let host_start: u64 = auth_start
+    for i in auth_start..auth_end {
+        if connection_url.byte(i) == '@' {
+            host_start = i + 1
+            break
+        }
+    }
+
+    let last_colon: Option<u64> = .None
+    for i in host_start..auth_end {
+        if connection_url.byte(i) == ':' {
+            last_colon = .Some(i)
+        }
+    }
+
+    let host_end: u64 = auth_end
+    let port: u16 = 5432
+    if last_colon is .Some(c_idx) {
+        let port_str: view str = connection_url[(c_idx + 1)..auth_end]
+        let parsed_port: Option<u16> = try {
+            let n: u64 = std.num.parse_u64(port_str.to_owned())?
+            if n <= 65535 { .Some(n.to_u16()) } else { .None }
+        } catch {
+            Malformed { .. } => .None,
+            std.Overflow {} => .None,
+        }
+        if parsed_port is .Some(p) {
+            host_end = c_idx
+            port = p
+        }
+    }
+
+    // Strip surrounding IPv6 brackets `[::1]` -> `::1`.
+    while host_start < host_end && connection_url.byte(host_start) == '[' {
+        host_start += 1
+    }
+    while host_end > host_start && connection_url.byte(host_end - 1) == ']' {
+        host_end -= 1
+    }
+    let clean_host: view str = connection_url[host_start..host_end]
+    .Some((clean_host.to_owned(), port))
+}
+
+priv fn make_timespec(ms: i64) -> std.os.Timespec {
+    std.os.Timespec {
+        sec: ms / 1000i64,
+        nsec: (ms % 1000i64) * 1_000_000i64,
+    }
+}
+
+priv fn socket_addr_from_ip(ip: std.sys.IpAddr, port: u16) -> std.sys.SocketAddr {
+    match ip {
+        .V4(v4) => std.sys.SocketAddr.V4 { ip: v4, port },
+        .V6(v6) => std.sys.SocketAddr.V6 { ip: v6, port, scope_id: 0u32 },
+    }
+}
+
+priv fn try_connect_host(host: str, port: u16, timeout_ms: i64) -> bool needs { std.sys.Dns, std.sys.Net } {
+    let timeout: std.os.Timespec = make_timespec(timeout_ms)
+    let literal_ip: Option<std.sys.IpAddr> = try {
+        .Some(std.sys.IpAddr.parse(host)?)
+    } catch {
+        Malformed { .. } => .None,
+    }
+    let addrs: Vec<std.sys.SocketAddr> = []
+    match literal_ip {
+        .Some(ip) => addrs.push(socket_addr_from_ip(ip, port)),
+        .None => {
+            let resolved: Vec<str> = try {
+                std.sys.Dns.resolve(host)?
+            } catch {
+                dns_err => {
+                    let _ = dns_err
+                    return false
+                },
+            }
+            for text in resolved {
+                let ip_opt: Option<std.sys.IpAddr> = try {
+                    .Some(std.sys.IpAddr.parse(text)?)
+                } catch {
+                    Malformed { .. } => .None,
+                }
+                if ip_opt is .Some(ip) {
+                    addrs.push(socket_addr_from_ip(ip, port))
+                }
+            }
+        },
+    }
+    for addr in addrs {
+        let connected: bool = try {
+            let fd: std.os.Fd = std.sys.Net.connect(addr, .Some(timeout))?
+            let _ = try { std.sys.Net.close(move fd)? } catch { std.sys.IoError { kind, path } => { let _ = (kind, path) } }
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if connected {
+            return true
+        }
+    }
+    false
+}
+
+/// Polls TCP connectivity to the database host/port with configurable retry/timeouts.
+pub fn wait_for_database_with(
+    connection_url: str,
+    verbose: bool,
+    max_attempts: u64,
+    sleep_ms: i64,
+    timeout_ms: i64,
+) needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { HookError } {
+    let .Some((host, port)) = parse_host_port(connection_url) else {
+        fail HookError.Message { text: "Invalid database connection URL" }
+    }
+    let show_logs: bool = verbose && is_interactive_tty()
+    if show_logs {
+        std.sys.Stdio.eprintln("Checking database availability at ${host}:${port}...")
+    }
+    for attempt in 1..=max_attempts {
+        if try_connect_host(host, port, timeout_ms) {
+            return
+        }
+        if attempt < max_attempts {
+            if show_logs {
+                std.sys.Stdio.eprintln("Database not ready yet, retrying in 1s (attempt ${attempt}/${max_attempts})...")
+            }
+            std.time.sleep(std.time.millis(sleep_ms))
+        }
+    }
+    fail .Message {
+        text: "Database at ${host}:${port} did not become ready after ${max_attempts} attempts",
+    }
+}
+
+/// Parameters for executing a post-creation hook command.
+pub struct HookContext {
+    pub command: str,
+    pub connection_url: str,
+    pub branch_name: str,
+    pub parent_branch: str,
+}
+
+/// Searches `.xata/` inside the repository root for a zero-config post-create hook script.
+pub fn find_convention_hook_file() -> Option<str> needs { std.sys.Fs } {
+    let root: str = find_repo_root()?
+    let xata_dir: str = std.path.join(root, ".xata")
+    if !is_directory(xata_dir) {
+        return .None
+    }
+    let candidates: Vec<str> = if std.os.target() is .Windows {
+        ["post-create.bat", "post-create.cmd", "post-create.ps1", "post-create.sh", "post-create"]
+    } else {
+        ["post-create", "post-create.sh", "post-create.bash"]
+    }
+    for candidate in candidates {
+        let p: str = std.path.join(xata_dir, candidate)
+        if is_regular_file(p) {
+            let resolved: str = try {
+                std.sys.Fs.resolve(p)?
+            } catch {
+                std.sys.IoError { .. } => p,
+            }
+            return .Some(resolved)
+        }
+    }
+    .None
+}
+
+/// Resolves the effective post-create hook command, honoring `--skip-post-create`.
+pub fn resolve_hook_command(config: ResolvedConfig, skip: bool) -> Option<str> needs { std.sys.Fs } {
+    if skip {
+        return .None
+    }
+    match config.post_create {
+        .Some(c) => .Some(c.clone()),
+        .None => find_convention_hook_file(),
+    }
+}
+
+/// Builds a `std.sys.EnvMap` snapshot of the current process environment.
+pub fn current_env_map() -> std.sys.EnvMap needs { std.sys.Env } {
+    let entries: Vec<std.sys.EnvEntryBytes> = std.sys.Env.vars_bytes()
+    try {
+        std.sys.EnvMap.from_entries_in(std.sys.EnvCase.host(), move entries)?
+    } catch {
+        Malformed { .. } => std.sys.EnvMap.empty_in(std.sys.EnvCase.host()),
+    }
+}
+
+priv fn env_map_to_strings(m: std.sys.EnvMap) -> Vec<str> {
+    let entries: Vec<std.sys.EnvEntryBytes> = m.entries_bytes()
+    let out: Vec<str> = Vec.with_capacity(entries.len())
+    for e in entries {
+        let k: Option<str> = try { .Some(e.key.to_str()?) } catch { Malformed { .. } => .None }
+        let v: Option<str> = try { .Some(e.value.to_str()?) } catch { Malformed { .. } => .None }
+        if k is .Some(ks) && v is .Some(vs) {
+            out.push("${ks}=${vs}")
+        }
+    }
+    out
+}
+
+priv fn build_hook_command(
+    ctx: HookContext,
+    config: ResolvedConfig,
+) -> std.sys.Command needs { std.sys.Env } fails { HookError } {
+    let cmd: std.sys.Command = std.sys.shell_command(ctx.command)
+    let env: std.sys.EnvMap = current_env_map()
+    let updated: std.sys.EnvMap = try {
+        let m1: std.sys.EnvMap = env.set("DATABASE_URL", ctx.connection_url)?
+        let m2: std.sys.EnvMap = m1.set("XATA_DATABASE_URL", ctx.connection_url)?
+        let m3: std.sys.EnvMap = m2.set("XATAN_BRANCH_NAME", ctx.branch_name)?
+        let m4: std.sys.EnvMap = m3.set("XATAN_PARENT_BRANCH", ctx.parent_branch)?
+        let m5: std.sys.EnvMap = m4.set("XATA_ORG_ID", config.org)?
+        let m6: std.sys.EnvMap = m5.set("XATA_PROJECT_ID", config.project)?
+        m6.set("XATA_DATABASE_NAME", config.database)?
+    } catch {
+        e => fail .Message { text: "Failed to prepare hook environment: ${e}" },
+    }
+    cmd.env = .Some(env_map_to_strings(updated))
+    cmd
+}
+
+pub fn exit_code_of(status: std.sys.Exit) -> u8 {
+    match status {
+        .Code { code } => code,
+        .Signal { .. } => 1,
+        .Unknown => 1,
+    }
+}
+
+priv fn self_executable() -> str needs { std.sys.Process } {
+    try {
+        std.sys.Process.self_path()?
+    } catch {
+        std.sys.IoError { .. } => "xatan",
+    }
+}
+
+priv fn spawn_detached(
+    cmd: std.sys.Command,
+    stderr_mode: std.sys.Stream,
+    label: str,
+) needs { std.sys.Process } fails { HookError } {
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: stderr_mode.clone(),
+        own_group: false,
+        reset_sigpipe: false,
+        detached: true,
+    }
+    let child: std.sys.IoChild = try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        e => fail .Message { text: "Failed to spawn ${label}: ${e}" },
+    }
+    match move child.detach() {
+        .Ok(_) => (),
+        .Err(d) => {
+            let std.sys.IoDetachError { child: ch, error } = move d
+            let msg: str = std.text.show(error)
+            std.sys.IoChild.abort(move ch)
+            fail .Message { text: "Failed to detach ${label}: ${msg}" }
+        },
+    }
+}
+
+/// Runs the post-create hook in background worker, interactive TTY foreground, or detached spawner mode.
+pub fn run_post_create_hook_with(
+    ctx: HookContext,
+    config: ResolvedConfig,
+    is_background_worker: bool,
+    max_attempts: u64,
+    sleep_ms: i64,
+    timeout_ms: i64,
+) needs { std.sys.Env, std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { HookError } {
+    if is_background_worker {
+        wait_for_database_with(ctx.connection_url, false, max_attempts, sleep_ms, timeout_ms)?
+        let cmd: std.sys.Command = build_hook_command(ctx, config)?
+        let out: std.sys.Output = try {
+            std.sys.Process.run_status(cmd)?
+        } catch {
+            e => fail .Message { text: "Failed to run hook: ${e}" },
+        }
+        if !(out.status is .Code { code: 0 }) {
+            if !out.stdout.is_empty() {
+                write_stderr(out.stdout)
+            }
+            if !out.stderr.is_empty() {
+                write_stderr(out.stderr)
+            }
+            let code: u8 = exit_code_of(out.status)
+            fail .Message { text: "Hook exited with non-zero status code: ${code}" }
+        }
+        return
+    }
+
+    if is_interactive_tty() {
+        wait_for_database_with(ctx.connection_url, true, max_attempts, sleep_ms, timeout_ms)?
+        let cmd: std.sys.Command = build_hook_command(ctx, config)?
+        let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+            stdin: .Inherit,
+            stdout: .Capture,
+            stderr: .Inherit,
+            own_group: false,
+            reset_sigpipe: false,
+            detached: false,
+        }
+        let child: std.sys.IoChild = try {
+            std.sys.spawn_io(cmd, opts)?
+        } catch {
+            e => fail .Message { text: "Failed to spawn hook: ${e}" },
+        }
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        loop {
+            buf.clear()
+            let n: u64 = try {
+                child.read_stdout_some(mut buf)?
+            } catch {
+                std.sys.IoError { .. } => break,
+            }
+            if n == 0 {
+                break
+            }
+            let _ = try std.sys.Stdio.write_err_bytes(buf.view_of())
+        }
+        let status: std.sys.Exit = try {
+            child.wait()?
+        } catch {
+            e => fail .Message { text: "Failed to wait for hook: ${e}" },
+        }
+        if !(status is .Code { code: 0 }) {
+            let code: u8 = exit_code_of(status)
+            fail .Message { text: "Hook exited with non-zero status code: ${code}" }
+        }
+        return
+    }
+
+    // Non-TTY parent: spawn detached background worker so `DATABASE_URL=$(xatan url)` returns immediately.
+    let cmd: std.sys.Command = std.sys.command(self_executable())
+    std.sys.arg(mut cmd, "run-create-hook")
+    std.sys.arg(mut cmd, "--command")
+    std.sys.arg(mut cmd, ctx.command)
+    std.sys.arg(mut cmd, "--connection-url")
+    std.sys.arg(mut cmd, ctx.connection_url)
+    std.sys.arg(mut cmd, "--branch-name")
+    std.sys.arg(mut cmd, ctx.branch_name)
+    std.sys.arg(mut cmd, "--parent-branch")
+    std.sys.arg(mut cmd, ctx.parent_branch)
+    spawn_detached(cmd, .Inherit, "hook in background")?
+}
+
+pub fn run_post_create_hook(
+    ctx: HookContext,
+    config: ResolvedConfig,
+    is_background_worker: bool,
+) needs { std.sys.Env, std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { HookError } {
+    run_post_create_hook_with(ctx, config, is_background_worker, 30, 1000, 1000)?
+}
+
+/// Spawns `xatan prune --yes` detached in the background.
+pub fn spawn_background_prune() needs { std.sys.Process } fails { HookError } {
+    let cmd: std.sys.Command = std.sys.command(self_executable())
+    std.sys.arg(mut cmd, "prune")
+    std.sys.arg(mut cmd, "--yes")
+    spawn_detached(cmd, .Null, "background prune")?
+}

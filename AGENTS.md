@@ -3,5 +3,5 @@
 Before yielding or proposing a PR, always execute the full verification chain:
 
 ```bash
-cargo fmt && cargo check && cargo clippy && cargo test
+blood check && blood lint && blood test && blood build xatan.main -o xatan
 ```
