@@ -15,7 +15,7 @@ mise use github:fiws/xatan
 Alternatively, you can build from source:
 
 ```bash
-blood build xatan.main -o xatan
+blood pkg fetch && blood build xatan.main -o xatan
 ```
 
 ## Setup & Configuration
